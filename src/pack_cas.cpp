@@ -602,6 +602,8 @@ auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
   }
 
   if (flock(impl->lock_fd, LOCK_EX | LOCK_NB) == 0) {
+    // a compaction may have ended since the read above
+    gen = impl->read_gen(ReadTxn(impl->env, nullptr).get());
     impl->cleanup_orphans(gen);
     impl->unlock_writer();
   }
