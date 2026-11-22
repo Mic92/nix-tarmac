@@ -144,8 +144,10 @@ for v in $versions; do
   echo "OK immutable $v: $plugin_lock"
 done
 
-# unsupported Nix: the dispatcher must fall back to the builtin fetcher
-nixbin=$(nix build --no-link --print-out-paths "nixpkgs#nixVersions.nix_2_31.out")/bin/nix
+# unsupported Nix (< 2.34): the dispatcher must fall back to the builtin
+# fetcher. Pinned, because nixpkgs has since dropped nix_2_31
+old_nixpkgs=github:NixOS/nixpkgs/f4b6996c4e8b9ee06ce147ec344c885f51071b14
+nixbin=$(nix build --no-link --print-out-paths "$old_nixpkgs#nixVersions.nix_2_31.out")/bin/nix
 plugin=$(nix build --no-link --print-out-paths "$repo#plugin-dispatcher")/lib/nix/plugins
 export XDG_CACHE_HOME="$work/cache-degrade"
 ref_hash=$("$nixbin" eval --extra-experimental-features 'nix-command flakes' \
