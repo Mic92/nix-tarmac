@@ -93,6 +93,8 @@ private:
 struct IngestResult {
   std::string root;
   uint64_t files = 0;
+  // newest member mtime: Nix's lastModified of an archive
+  int64_t last_modified = 0;
 };
 
 // consumes and frees the archive; caller opened it (file, memory, stream)
