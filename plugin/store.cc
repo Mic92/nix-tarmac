@@ -125,9 +125,9 @@ auto parseToMemory(nix::Source &source, nix::FileSerialisationMethod method)
     parseDump(sink, source);
     break;
   case nix::FileSerialisationMethod::Flat:
-    accessor->root = nix::MemorySourceAccessor::File::Regular{};
-    sink.createRegularFile(nix::CanonPath::root,
-                           [&](auto &fileSink) { source.drainInto(fileSink); });
+    accessor->root = nix::MemorySourceAccessor::File::Regular{
+        .contents = source.drain(),
+    };
     break;
   }
   return accessor;
