@@ -12,9 +12,25 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
 #include <vector>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#include <sys/syscall.h>
+
+// interposes liblmdb's msync to count synchronous index flushes
+static unsigned msyncs = 0;
+extern "C" __attribute__((visibility("default"))) int
+msync(void *addr, size_t len, int flags) {
+  if ((flags & MS_SYNC) != 0)
+    msyncs++;
+  return static_cast<int>(syscall(SYS_msync, addr, len, flags));
+}
+#endif
 
 namespace {
 
@@ -98,8 +114,15 @@ void killer(const std::string &dir, const std::string &log, uint64_t seed) {
 void crash_recovery(const std::string &dir) {
   std::string log = dir + "/../crash-log";
   remove(log.c_str());
-  for (uint64_t round = 0; round < 20; round++)
+  for (uint64_t round = 0; round < 20; round++) {
     killer(dir, log, round);
+    if (round == 0) // tear a line on purpose, so the cut below always matters
+      std::ofstream(log, std::ios::app) << "torn";
+    // a kill can tear the last line, and the next round would append to it
+    std::ifstream in(log);
+    std::string s(std::istreambuf_iterator<char>(in), {});
+    assert(truncate(log.c_str(), s.rfind('\n') + 1) == 0); // npos + 1 == 0
+  }
 
   auto cas = PackCas::open(dir);
   FILE *f = fopen(log.c_str(), "r");
@@ -117,11 +140,27 @@ void crash_recovery(const std::string &dir) {
   printf("crash recovery: %zu synced hashes survived 20 kills\n", n);
 }
 
+// a lone commit syncs the index once, a batch's sync() at least twice
+void ordered_commits([[maybe_unused]] const std::string &dir) {
+#ifdef __linux__
+  auto cas = PackCas::open(dir);
+  unsigned before = msyncs;
+  cas->meta_put("k", "v");
+  assert(msyncs > before);
+  (void) cas->put("ordered");
+  before = msyncs;
+  cas->sync();
+  assert(msyncs >= before + 2);
+  printf("ordered commits ok\n");
+#endif
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   std::string dir = argc > 1 ? argv[1] : make_test_dir("packcas-crash-test");
   concurrent_writers(dir);
   crash_recovery(dir);
+  ordered_commits(dir + "/ordered");
   return 0;
 }

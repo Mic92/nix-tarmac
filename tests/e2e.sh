@@ -144,8 +144,10 @@ for v in $versions; do
   echo "OK immutable $v: $plugin_lock"
 done
 
-# unsupported Nix: the dispatcher must fall back to the builtin fetcher
-nixbin=$(nix build --no-link --print-out-paths "nixpkgs#nixVersions.nix_2_31.out")/bin/nix
+# unsupported Nix (< 2.34): the dispatcher must fall back to the builtin
+# fetcher. Pinned, because nixpkgs has since dropped nix_2_31
+old_nixpkgs=github:NixOS/nixpkgs/f4b6996c4e8b9ee06ce147ec344c885f51071b14
+nixbin=$(nix build --no-link --print-out-paths "$old_nixpkgs#nixVersions.nix_2_31.out")/bin/nix
 plugin=$(nix build --no-link --print-out-paths "$repo#plugin-dispatcher")/lib/nix/plugins
 export XDG_CACHE_HOME="$work/cache-degrade"
 ref_hash=$("$nixbin" eval --extra-experimental-features 'nix-command flakes' \
@@ -204,5 +206,25 @@ for v in $versions; do
     echo "FAIL evalstore $v: build output mismatch" >&2
     exit 1
   }
+  # queryValidPaths: a copy brings in only what the eval store lacks
+  copy=$("$nixbin" copy "${common[@]}" --to "$evalstore" "$drv" "$out" 2>&1) &&
+    [[ $copy == *"copying 1 paths"* ]] || {
+    echo "FAIL evalstore $v: queryValidPaths: $copy" >&2
+    exit 1
+  }
+  # records copied without their blobs, as after a GC: the .drv is invalid
+  # and its record dropped
+  mdb=$(nix build --no-link --print-out-paths nixpkgs#lmdb.bin)/bin
+  mkdir -p "$work/collected-$v/index"
+  "$mdb/mdb_dump" -s meta "$work/evalstore-$v/index" | "$mdb/mdb_load" -s meta "$work/collected-$v/index"
+  collected=(--plugin-files "$plugin" --store "tarmac://$work/collected-$v")
+  invalid=$("$nixbin-store" "${collected[@]}" --check-validity --print-invalid "$drv" "${drv%.drv}-x.drv")
+  [[ $invalid == "$drv"$'\n'"${drv%.drv}-x.drv" &&
+    $("$nixbin" store path-from-hash-part --extra-experimental-features nix-command \
+      "${collected[@]}" "${drv:11:32}" 2>&1) == *"no store path"* ]] || {
+    echo "FAIL evalstore $v: collected: $invalid" >&2
+    exit 1
+  }
+  "$repo/tests/store_add.sh" "$nixbin" "$plugin" "$work/storeadd-$v"
   echo "OK evalstore $v: eval + build via $evalstore"
 done
