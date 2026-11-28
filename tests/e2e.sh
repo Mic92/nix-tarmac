@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # fetch a tarball flake input with the builtin fetcher and with the plugin;
-# narHash must match and the plugin must actually populate its store
+# the tree attributes must match and the plugin must actually populate its
+# store
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -25,7 +26,29 @@ echo replaced >"$work/src/sub/nested.txt"
 tar -C "$work" -rf "$work/src.tar" src/sub/nested.txt
 gzip "$work/src.tar"
 url="file://$work/src.tar.gz"
-expr="(builtins.fetchTree { type = \"tarball\"; url = \"$url\"; }).narHash"
+# narHash and lastModified
+attrs_of() {
+  echo "builtins.toJSON (removeAttrs (builtins.fetchTree { type = \"tarball\"; url = \"$1\"; }) [ \"outPath\" ])"
+}
+expr=$(attrs_of "$url")
+
+# a zip keeps its executable bit and symlink only when libarchive reads the
+# central directory, which it cannot do on a stream
+python3 - "$work/src.zip" <<'EOF'
+import sys, zipfile
+
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    for name, mode, data in [
+        ("src/run", 0o100755, "#!/bin/sh\n"),
+        ("src/link", 0o120777, "run"),
+        ("src/sub/plain", 0o100644, "plain\n"),
+    ]:
+        info = zipfile.ZipInfo(name, (2020, 1, 2, 3, 4, 6))
+        info.create_system = 3
+        info.external_attr = mode << 16
+        z.writestr(info, data)
+EOF
+zip_expr=$(attrs_of "file://$work/src.zip")
 
 for v in $versions; do
   nixbin=$(nix build --no-link --print-out-paths "$repo#plugin-$v.nix.out")/bin/nix
@@ -43,7 +66,16 @@ for v in $versions; do
     exit 1
   }
   [[ $builtin_hash == "$plugin_hash" ]] || {
-    echo "FAIL $v: narHash mismatch: builtin=$builtin_hash plugin=$plugin_hash" >&2
+    echo "FAIL $v: tree mismatch: builtin=$builtin_hash plugin=$plugin_hash" >&2
+    exit 1
+  }
+
+  export XDG_CACHE_HOME="$work/cache-builtin-$v"
+  builtin_zip=$("$nixbin" eval "${common[@]}" --expr "$zip_expr")
+  export XDG_CACHE_HOME="$work/cache-plugin-$v"
+  plugin_zip=$("$nixbin" eval "${common[@]}" --plugin-files "$plugin" --expr "$zip_expr")
+  [[ $builtin_zip == "$plugin_zip" ]] || {
+    echo "FAIL $v: zip mismatch: builtin=$builtin_zip plugin=$plugin_zip" >&2
     exit 1
   }
 
@@ -52,7 +84,7 @@ for v in $versions; do
   hit_hash=$("$nixbin" eval "${common[@]}" --plugin-files "$plugin" --expr "$expr")
   mv "$work/src.tar.gz.hidden" "$work/src.tar.gz"
   [[ $hit_hash == "$builtin_hash" ]] || {
-    echo "FAIL $v: cache hit narHash mismatch" >&2
+    echo "FAIL $v: cache hit mismatch" >&2
     exit 1
   }
 

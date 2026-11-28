@@ -17,6 +17,7 @@
 #include <nix/util/canon-path.hh>
 #include <nix/util/error.hh>
 #include <nix/util/file-descriptor.hh>
+#include <nix/util/file-system.hh>
 #include <nix/util/fun.hh>
 #include <nix/util/hash.hh>
 #include <nix/util/logging.hh>
@@ -43,7 +44,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -98,6 +98,12 @@ auto has_tarball_extension(const nix::ParsedURL &url) -> bool {
   });
 }
 
+auto is_zip(const std::string &url) -> bool {
+  const auto parsed = nix::parseURL(url);
+  return !parsed.path.empty() &&
+         nix::toLower(parsed.path.back()).ends_with(".zip");
+}
+
 auto open_archive(nix::Source &source, const std::string &url)
     -> std::pair<struct archive *, std::unique_ptr<SourceReader>> {
   auto reader = std::make_unique<SourceReader>(source);
@@ -112,6 +118,18 @@ auto open_archive(nix::Source &source, const std::string &url)
     throw nix::Error("failed to read tarball '%s': %s", url, err);
   }
   return {arc, std::move(reader)};
+}
+
+// Like the builtin, a zip is written to a file first: libarchive only reads
+// its central directory, and so its modes and symlinks, when it can seek.
+auto ingest_zip(TreeStore &store, nix::Source &source) -> IngestResult {
+  auto [fd, path] = nix::createTempFile("nix-zipfile");
+  const nix::AutoDelete cleanup{path};
+  {
+    nix::FdSink sink(fd.get());
+    source.drainInto(sink);
+  }
+  return ingest_tarball_file(store, std::filesystem::path(path).string());
 }
 
 struct FastTarballInputScheme : nix::fetchers::InputScheme {
@@ -231,7 +249,8 @@ struct FastTarballInputScheme : nix::fetchers::InputScheme {
     const auto url = nix::fetchers::getStrAttr(input.attrs, "url");
     auto &ctx = *Ctx::get();
 
-    const nix::fetchers::Cache::Key key{"tarmac", {{"url", url}}};
+    // "2": entries now hold lastModified, and a zip its real tree
+    const nix::fetchers::Cache::Key key{"tarmac2", {{"url", url}}};
     auto cached = settings.getCache()->lookupExpired(key);
 
     if (cached) {
@@ -274,6 +293,10 @@ struct FastTarballInputScheme : nix::fetchers::InputScheme {
       input = std::move(immutable);
     }
 
+    if (const auto at = nix::fetchers::maybeGetIntAttr(info, "lastModified");
+        at && *at != 0 && !input.attrs.contains("lastModified")) {
+      input.attrs.insert_or_assign("lastModified", *at);
+    }
     input.attrs.insert_or_assign("narHash",
                                  nix::fetchers::getStrAttr(info, "narHash"));
 
@@ -305,8 +328,13 @@ private:
     });
 
     const std::scoped_lock lock(ctx.mutex);
-    auto [arc, reader] = open_archive(*source, url);
-    auto ingest = ingest_archive(ctx.store, arc);
+    IngestResult ingest;
+    if (is_zip(url)) {
+      ingest = ingest_zip(ctx.store, *source);
+    } else {
+      auto [arc, reader] = open_archive(*source, url);
+      ingest = ingest_archive(ctx.store, arc);
+    }
     // like the builtin: a single top-level directory is stripped
     if (auto top = ctx.store.readTree(ingest.root);
         top.size() == 1 && top[0].type == 'd') {
@@ -333,6 +361,7 @@ private:
         {"etag", result->etag},
         {"root", to_hex(ingest.root)},
         {"narHash", narHashSri},
+        {"lastModified", static_cast<uint64_t>(ingest.last_modified)},
     };
     if (result->immutableUrl) {
       info.insert_or_assign("immutableUrl", *result->immutableUrl);
