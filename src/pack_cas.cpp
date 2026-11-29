@@ -586,6 +586,13 @@ auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
   mdb_check(mdb_env_open(impl->env, idx_dir.c_str(),
                          MDB_NOMETASYNC | MDB_WRITEMAP | MDB_NOTLS, kFileMode),
             "env_open");
+  // LMDB sets close-on-exec on its other files, but not on the data file
+  mdb_filehandle_t data_fd = -1;
+  mdb_check(mdb_env_get_fd(impl->env, &data_fd), "env_get_fd");
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+  if (fcntl(data_fd, F_SETFD, FD_CLOEXEC) < 0) {
+    sys_err("set close-on-exec on " + idx_dir);
+  }
   MDB_txn *txn = nullptr;
   begin_write(impl->env, &txn);
   uint64_t gen = 0;
