@@ -54,9 +54,12 @@ struct Ctx {
     static std::mutex mutex;
     static std::map<std::string, std::shared_ptr<Ctx>> instances;
     const std::scoped_lock lock(mutex);
-    auto &ctx = instances[dir];
+    // canonical() needs the directory to exist
+    std::filesystem::create_directories(dir);
+    const auto key = std::filesystem::canonical(dir).string();
+    auto &ctx = instances[key];
     if (!ctx) {
-      ctx = std::make_shared<Ctx>(dir);
+      ctx = std::make_shared<Ctx>(key);
     }
     return ctx;
   }
