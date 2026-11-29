@@ -132,7 +132,9 @@ void crash_recovery(const std::string &dir) {
   std::string out;
   while (fgets(line, sizeof(line), f)) {
     assert(strlen(line) == 65);
-    assert(cas->get(from_hex({line, 64}), out));
+    const std::string hash = from_hex({line, 64});
+    // an entry that decodes is not yet the blob put() filed under that hash
+    assert(cas->get(hash, out) && blake3_hash(out) == hash);
     n++;
   }
   fclose(f);
