@@ -1,4 +1,5 @@
 // cases mirror nix/src/libfetchers-tests/merkle-tar-adapter.cc
+#include "test_tmp.hpp"
 #include "tree.hpp"
 
 #include <archive.h>
@@ -127,10 +128,8 @@ void must_fail(TreeStore &store, Tar &tar, const char *what) {
 } // namespace
 
 int main(int argc, char **argv) {
-  std::string dir = argc > 1 ? argv[1] : "/tmp/packcas-tar-semantics-test";
-  std::string cmd = "rm -rf " + dir;
-  if (system(cmd.c_str()) != 0)
-    return 1;
+  std::string dir =
+      argc > 1 ? argv[1] : make_test_dir("packcas-tar-semantics-test");
   TreeStore store(PackCas::open(dir));
 
   {

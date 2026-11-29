@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # fetch a tarball flake input with the builtin fetcher and with the plugin;
-# narHash must match and the plugin must actually populate its store
+# the tree attributes must match and the plugin must actually populate its
+# store
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -25,7 +26,29 @@ echo replaced >"$work/src/sub/nested.txt"
 tar -C "$work" -rf "$work/src.tar" src/sub/nested.txt
 gzip "$work/src.tar"
 url="file://$work/src.tar.gz"
-expr="(builtins.fetchTree { type = \"tarball\"; url = \"$url\"; }).narHash"
+# narHash and lastModified
+attrs_of() {
+  echo "builtins.toJSON (removeAttrs (builtins.fetchTree { type = \"tarball\"; url = \"$1\"; }) [ \"outPath\" ])"
+}
+expr=$(attrs_of "$url")
+
+# a zip keeps its executable bit and symlink only when libarchive reads the
+# central directory, which it cannot do on a stream
+python3 - "$work/src.zip" <<'EOF'
+import sys, zipfile
+
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    for name, mode, data in [
+        ("src/run", 0o100755, "#!/bin/sh\n"),
+        ("src/link", 0o120777, "run"),
+        ("src/sub/plain", 0o100644, "plain\n"),
+    ]:
+        info = zipfile.ZipInfo(name, (2020, 1, 2, 3, 4, 6))
+        info.create_system = 3
+        info.external_attr = mode << 16
+        z.writestr(info, data)
+EOF
+zip_expr=$(attrs_of "file://$work/src.zip")
 
 for v in $versions; do
   nixbin=$(nix build --no-link --print-out-paths "$repo#plugin-$v.nix.out")/bin/nix
@@ -43,7 +66,16 @@ for v in $versions; do
     exit 1
   }
   [[ $builtin_hash == "$plugin_hash" ]] || {
-    echo "FAIL $v: narHash mismatch: builtin=$builtin_hash plugin=$plugin_hash" >&2
+    echo "FAIL $v: tree mismatch: builtin=$builtin_hash plugin=$plugin_hash" >&2
+    exit 1
+  }
+
+  export XDG_CACHE_HOME="$work/cache-builtin-$v"
+  builtin_zip=$("$nixbin" eval "${common[@]}" --expr "$zip_expr")
+  export XDG_CACHE_HOME="$work/cache-plugin-$v"
+  plugin_zip=$("$nixbin" eval "${common[@]}" --plugin-files "$plugin" --expr "$zip_expr")
+  [[ $builtin_zip == "$plugin_zip" ]] || {
+    echo "FAIL $v: zip mismatch: builtin=$builtin_zip plugin=$plugin_zip" >&2
     exit 1
   }
 
@@ -52,7 +84,7 @@ for v in $versions; do
   hit_hash=$("$nixbin" eval "${common[@]}" --plugin-files "$plugin" --expr "$expr")
   mv "$work/src.tar.gz.hidden" "$work/src.tar.gz"
   [[ $hit_hash == "$builtin_hash" ]] || {
-    echo "FAIL $v: cache hit narHash mismatch" >&2
+    echo "FAIL $v: cache hit mismatch" >&2
     exit 1
   }
 
@@ -112,8 +144,10 @@ for v in $versions; do
   echo "OK immutable $v: $plugin_lock"
 done
 
-# unsupported Nix: the dispatcher must fall back to the builtin fetcher
-nixbin=$(nix build --no-link --print-out-paths "nixpkgs#nixVersions.nix_2_31.out")/bin/nix
+# unsupported Nix (< 2.34): the dispatcher must fall back to the builtin
+# fetcher. Pinned, because nixpkgs has since dropped nix_2_31
+old_nixpkgs=github:NixOS/nixpkgs/f4b6996c4e8b9ee06ce147ec344c885f51071b14
+nixbin=$(nix build --no-link --print-out-paths "$old_nixpkgs#nixVersions.nix_2_31.out")/bin/nix
 plugin=$(nix build --no-link --print-out-paths "$repo#plugin-dispatcher")/lib/nix/plugins
 export XDG_CACHE_HOME="$work/cache-degrade"
 ref_hash=$("$nixbin" eval --extra-experimental-features 'nix-command flakes' \
@@ -172,5 +206,25 @@ for v in $versions; do
     echo "FAIL evalstore $v: build output mismatch" >&2
     exit 1
   }
+  # queryValidPaths: a copy brings in only what the eval store lacks
+  copy=$("$nixbin" copy "${common[@]}" --to "$evalstore" "$drv" "$out" 2>&1) &&
+    [[ $copy == *"copying 1 paths"* ]] || {
+    echo "FAIL evalstore $v: queryValidPaths: $copy" >&2
+    exit 1
+  }
+  # records copied without their blobs, as after a GC: the .drv is invalid
+  # and its record dropped
+  mdb=$(nix build --no-link --print-out-paths nixpkgs#lmdb.bin)/bin
+  mkdir -p "$work/collected-$v/index"
+  "$mdb/mdb_dump" -s meta "$work/evalstore-$v/index" | "$mdb/mdb_load" -s meta "$work/collected-$v/index"
+  collected=(--plugin-files "$plugin" --store "tarmac://$work/collected-$v")
+  invalid=$("$nixbin-store" "${collected[@]}" --check-validity --print-invalid "$drv" "${drv%.drv}-x.drv")
+  [[ $invalid == "$drv"$'\n'"${drv%.drv}-x.drv" &&
+    $("$nixbin" store path-from-hash-part --extra-experimental-features nix-command \
+      "${collected[@]}" "${drv:11:32}" 2>&1) == *"no store path"* ]] || {
+    echo "FAIL evalstore $v: collected: $invalid" >&2
+    exit 1
+  }
+  "$repo/tests/store_add.sh" "$nixbin" "$plugin" "$work/storeadd-$v"
   echo "OK evalstore $v: eval + build via $evalstore"
 done

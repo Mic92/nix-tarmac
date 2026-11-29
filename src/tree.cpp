@@ -285,11 +285,13 @@ auto read_item(archive *arc, archive_entry *header, ReadBuf &buf) -> TarItem {
   return item;
 }
 
-void read_items(archive *arc, ItemQueue &queue) {
+// `newest` becomes the newest member mtime
+void read_items(archive *arc, ItemQueue &queue, int64_t &newest) {
   archive_entry *header = nullptr;
   auto buf = std::make_unique<ReadBuf>();
   int res = 0;
   while ((res = archive_read_next_header(arc, &header)) == ARCHIVE_OK) {
+    newest = std::max<int64_t>(newest, archive_entry_mtime(header));
     queue.push(read_item(arc, header, *buf));
   }
   if (res != ARCHIVE_EOF) {
@@ -421,9 +423,10 @@ auto TreeStore::hasTree(const std::string &tree_id) -> bool {
 auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
   const ArchivePtr guard(arc, archive_read_free);
   ItemQueue queue;
+  int64_t newest = 0; // the producer's until it is joined
   std::jthread producer([&] -> void {
     try {
-      read_items(arc, queue);
+      read_items(arc, queue, newest);
       queue.finish();
     } catch (...) {
       queue.finish(std::current_exception());
@@ -446,6 +449,7 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
     std::rethrow_exception(queue.err);
   }
 
+  res.last_modified = newest;
   res.root = flush_tree(store, root);
   store.registerRoot(res.root);
   store.sync();
