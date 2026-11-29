@@ -79,7 +79,10 @@ void concurrent_writers(const std::string &dir) {
 
 // child appends the batch's hashes to the log only after sync() returned,
 // so everything in the log must survive a SIGKILL
-void killer(const std::string &dir, const std::string &log, uint64_t seed) {
+void killer(const std::string &dir, const std::string &log, uint64_t seed,
+            bool await_batch) {
+  int logged[2];
+  assert(pipe(logged) == 0);
   pid_t pid = fork();
   assert(pid >= 0);
   if (pid == 0) {
@@ -101,21 +104,27 @@ void killer(const std::string &dir, const std::string &log, uint64_t seed) {
         fflush(f);
         assert(data_sync(fileno(f)) == 0);
         batch.clear();
+        assert(write(logged[1], "b", 1) == 1);
       }
     }
   }
+  close(logged[1]); // so that read() fails if the child died
+  char c;
+  assert(!await_batch || read(logged[0], &c, 1) == 1);
   std::mt19937_64 rng(seed ^ 0xdead);
   usleep(2000 + rng() % 60000);
   kill(pid, SIGKILL);
   int st;
   assert(waitpid(pid, &st, 0) == pid && WIFSIGNALED(st));
+  close(logged[0]);
 }
 
 void crash_recovery(const std::string &dir) {
   std::string log = dir + "/../crash-log";
   remove(log.c_str());
   for (uint64_t round = 0; round < 20; round++) {
-    killer(dir, log, round);
+    // even rounds may kill as early as in open()
+    killer(dir, log, round, round % 2 == 1);
     if (round == 0) // tear a line on purpose, so the cut below always matters
       std::ofstream(log, std::ios::app) << "torn";
     // a kill can tear the last line, and the next round would append to it
