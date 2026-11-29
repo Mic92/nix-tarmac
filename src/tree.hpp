@@ -8,10 +8,10 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -76,8 +76,9 @@ public:
   auto roots_info() -> std::vector<RootInfo>;
 
 private:
-  void mark_live(const std::string &root,
-                 std::unordered_set<std::string> &live);
+  void mark_live(const std::string &root, PackCas::HashSet &live);
+  // expires roots and returns what the others keep; nullopt if none expired
+  auto mark(uint64_t now) -> std::optional<PackCas::HashSet>;
   auto expire_roots(std::string_view prefix, uint64_t now) -> size_t;
   void flush_touches();
 
