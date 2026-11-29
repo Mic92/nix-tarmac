@@ -285,6 +285,7 @@ struct PackCas::Impl {
   MDB_dbi blobs{};
   MDB_dbi meta{};
   int lock_fd = -1;
+  int dir_fd = -1;
 
   std::mutex map_mu;
   std::shared_ptr<Mapping> cur;
@@ -302,6 +303,7 @@ struct PackCas::Impl {
   }
   uint64_t committed_end = 0; // pack size covered by committed index
   uint64_t end = 0;           // pack size including current batch
+  bool dir_synced = false;    // by this handle, before its first commit
 
   std::string compress_buf;
 
@@ -318,6 +320,9 @@ struct PackCas::Impl {
     cur.reset();
     if (lock_fd >= 0) {
       close(lock_fd);
+    }
+    if (dir_fd >= 0) {
+      close(dir_fd);
     }
     if (env != nullptr) {
       mdb_env_close(env);
@@ -439,10 +444,21 @@ struct PackCas::Impl {
     }
   }
 
+  // a file's own sync need not put its directory entry on disk
+  void sync_dir() const {
+    if (fsync(dir_fd) < 0) {
+      sys_err("fsync " + dir);
+    }
+  }
+
   // ends the batch even when it throws
   void commit_batch() {
     auto mapping = current();
     try {
+      if (!dir_synced) {
+        sync_dir();
+        dir_synced = true;
+      }
       if (data_sync(mapping->pack_fd) < 0) {
         sys_err("fdatasync pack");
       }
@@ -569,6 +585,10 @@ auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
   auto impl = std::make_unique<Impl>();
   impl->dir = dir;
   std::filesystem::create_directories(dir);
+  impl->dir_fd = open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (impl->dir_fd < 0) {
+    sys_err("open " + dir);
+  }
   const std::string idx_dir = dir + "/index";
   if (mkdir(idx_dir.c_str(), kDirMode) < 0 && errno != EEXIST) {
     sys_err("mkdir " + idx_dir);
@@ -768,6 +788,7 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
     }
     mdb_cursor_close(cursor);
     write_all(new_fd, buf);
+    impl.sync_dir();
     if (data_sync(new_fd) < 0) {
       sys_err("fdatasync new pack");
     }
