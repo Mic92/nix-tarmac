@@ -391,6 +391,10 @@ auto TreeStore::readTree(const std::string &tree_id) -> std::vector<TreeEntry> {
       throw CorruptError("corrupt tree object: truncated");
     }
     entry.name = std::string(buf.substr(pos, name_len));
+    if (entry.name.empty() || entry.name == "." || entry.name == ".." ||
+        entry.name.contains('/') || entry.name.contains('\0')) {
+      throw CorruptError("corrupt tree object: bad name");
+    }
     pos += name_len;
     const auto id_len = static_cast<uint8_t>(buf[pos++]);
     if (pos + id_len > buf.size()) {
