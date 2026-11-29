@@ -39,7 +39,12 @@ public:
   void sync();
 
   auto pack_size() -> uint64_t;
-  void compact(const std::function<bool(std::string_view)> &live);
+  // rewrites the pack with the blobs `live` accepts. mark, if given, runs
+  // first, under the writer lock that a batch holds from its first write
+  // to its commit: a keep-set it decides covers every root committed
+  // before the sweep. It returns false to leave the pack as it is.
+  void compact(const std::function<bool(std::string_view)> &live,
+               const std::function<bool()> &mark = {});
 
   // separate dbi; writes join an open batch
   void meta_put(std::string_view key, std::string_view val);

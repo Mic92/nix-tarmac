@@ -548,17 +548,22 @@ void TreeStore::flush_touches() {
   }
 }
 
-auto TreeStore::expire_roots(std::string_view prefix, uint64_t now) -> size_t {
+auto TreeStore::expire_roots(std::string_view prefix, uint64_t now,
+                             bool remove) -> size_t {
   std::vector<std::string> expired;
+  // a root stamped after `now`, by a writer the pass waited for, is new
   cas_->meta_scan(prefix,
                   [&](std::string_view key, std::string_view val) -> bool {
-                    if (is_timestamp(val) && now - rbe64(val) >= ttl_ns_) {
+                    if (is_timestamp(val) && rbe64(val) <= now &&
+                        now - rbe64(val) >= ttl_ns_) {
                       expired.emplace_back(key);
                     }
                     return true;
                   });
   for (const auto &key : expired) {
-    cas_->meta_del(key);
+    if (remove) {
+      cas_->meta_del(key);
+    }
   }
   return expired.size();
 }
@@ -589,30 +594,42 @@ void TreeStore::maybeGc() {
     return;
   }
   cas_->meta_put("lastgc", be64(now));
-  if (expire_roots("R", now) + expire_roots("B", now) == 0) {
+  // a pass with nothing to expire takes no writer lock
+  if (expire_roots("R", now, false) + expire_roots("B", now, false) == 0) {
     return;
   }
   std::unordered_set<std::string> live;
-  std::vector<std::string> broken;
-  cas_->meta_scan("R", [&](std::string_view key, std::string_view) -> bool {
-    const std::string root(key.substr(1));
-    try {
-      mark_live(root, live);
-    } catch (const std::exception &) {
-      broken.push_back(root);
+  // under the writer lock, which a batch holds from its first write to
+  // its commit: no batch commits a root between the keep-set and the
+  // sweep
+  const auto mark = [&] -> bool {
+    if (expire_roots("R", now) + expire_roots("B", now) == 0) {
+      return false;
     }
+    std::vector<std::string> broken;
+    cas_->meta_scan("R", [&](std::string_view key, std::string_view) -> bool {
+      const std::string root(key.substr(1));
+      try {
+        mark_live(root, live);
+      } catch (const std::exception &) {
+        broken.push_back(root);
+      }
+      return true;
+    });
+    for (const auto &root : broken) {
+      cas_->meta_del("R" + root);
+    }
+    cas_->meta_scan("B", [&](std::string_view key, std::string_view) -> bool {
+      live.insert(std::string(key.substr(1)));
+      return true;
+    });
     return true;
-  });
-  for (const auto &root : broken) {
-    cas_->meta_del("R" + root);
-  }
-  cas_->meta_scan("B", [&](std::string_view key, std::string_view) -> bool {
-    live.insert(std::string(key.substr(1)));
-    return true;
-  });
-  cas_->compact([&](std::string_view hash) -> bool {
-    return live.contains(std::string(hash));
-  });
+  };
+  cas_->compact(
+      [&](std::string_view hash) -> bool {
+        return live.contains(std::string(hash));
+      },
+      mark);
 }
 
 auto TreeStore::roots_info() -> std::vector<TreeStore::RootInfo> {
