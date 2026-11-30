@@ -65,8 +65,6 @@ constexpr auto kLockPoll = std::chrono::milliseconds(50);
 constexpr int kMaxGenerationRetries = 8;
 constexpr size_t kMinCompressSize = 64;
 constexpr std::string_view kPackPrefix = "pack.";
-// mismatch wipes the cache; bump when IndexEntry or the pack encoding changes
-constexpr std::string_view kFormat = "2";
 
 [[noreturn]] void sys_err(const std::string &what) {
   throw std::system_error(errno, std::generic_category(), what);
@@ -293,7 +291,6 @@ struct PackCas::Impl {
   MDB_env *env = nullptr;
   MDB_dbi blobs{};
   MDB_dbi meta{};
-  int lock_fd = -1;
   int dir_fd = -1;
 
   std::mutex map_mu;
@@ -327,9 +324,6 @@ struct PackCas::Impl {
     }
     retired.clear();
     cur.reset();
-    if (lock_fd >= 0) {
-      close(lock_fd);
-    }
     if (dir_fd >= 0) {
       close(dir_fd);
     }
@@ -347,7 +341,7 @@ struct PackCas::Impl {
     MDB_val val;
     const int res = mdb_get(txn, meta, &key, &val);
     if (res == MDB_NOTFOUND) {
-      return 0;
+      throw CorruptError("the index names no pack");
     }
     mdb_check(res, "mdb_get gen");
     uint64_t gen = 0;
@@ -412,14 +406,36 @@ struct PackCas::Impl {
     return mapping;
   }
 
+  auto live_pack(MDB_txn *txn) -> std::shared_ptr<Mapping> {
+    auto mapping = mapping_for(read_gen(txn), false);
+    if (!mapping) {
+      throw CorruptError("the pack that the index names is missing");
+    }
+    return mapping;
+  }
+
   auto current() -> std::shared_ptr<Mapping> {
     const std::scoped_lock lock(map_mu);
     return cur;
   }
 
+  // The writer lock: the directory's own, which nobody can take away as long
+  // as a file is in it. Unlike lock_writer() it waits without a bound, as LMDB
+  // does.
+  void lock() const {
+    while (flock(dir_fd, LOCK_EX) < 0) {
+      if (errno != EINTR) {
+        sys_err("flock");
+      }
+    }
+  }
+
+  // not left to close(): a forked child has the lock as well
+  void unlock() const { flock(dir_fd, LOCK_UN); }
+
   void lock_writer() const {
     for (std::chrono::milliseconds waited{0};; waited += kLockPoll) {
-      if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
+      if (flock(dir_fd, LOCK_EX | LOCK_NB) == 0) {
         return;
       }
       if (errno != EWOULDBLOCK) {
@@ -433,8 +449,6 @@ struct PackCas::Impl {
     }
   }
 
-  void unlock_writer() const { flock(lock_fd, LOCK_UN); }
-
   void begin_batch() {
     lock_writer();
     try {
@@ -442,7 +456,7 @@ struct PackCas::Impl {
       begin_write(env, &txn);
       writer_thread = std::this_thread::get_id();
       wtxn = txn;
-      auto mapping = mapping_for(read_gen(txn), true);
+      auto mapping = live_pack(txn);
       end = committed_end = mapping->file_size();
       mapping->size = end;
     } catch (...) {
@@ -450,7 +464,7 @@ struct PackCas::Impl {
         mdb_txn_abort(wtxn);
         wtxn = nullptr;
       }
-      unlock_writer();
+      unlock();
       throw;
     }
   }
@@ -481,7 +495,7 @@ struct PackCas::Impl {
     }
     committed_end = end;
     mapping->size = end;
-    unlock_writer();
+    unlock();
   }
 
   void abort_batch() {
@@ -493,7 +507,7 @@ struct PackCas::Impl {
       end = committed_end;
     }
     mapping->size = end;
-    unlock_writer();
+    unlock();
   }
 
   auto lookup(std::string_view hash, IndexEntry &entry, uint64_t *gen_out) const
@@ -530,28 +544,6 @@ struct PackCas::Impl {
       }
     }
     throw std::runtime_error("pack generation churn");
-  }
-
-  void check_format(MDB_txn *txn) const {
-    MDB_val key = to_val("format");
-    MDB_val val;
-    const int res = mdb_get(txn, meta, &key, &val);
-    if (res == MDB_SUCCESS) {
-      if (to_view(val) != kFormat) {
-        throw CorruptError("unsupported cache format");
-      }
-      return;
-    }
-    if (res != MDB_NOTFOUND) {
-      mdb_check(res, "mdb_get format");
-    }
-    MDB_stat stats;
-    mdb_check(mdb_stat(txn, blobs, &stats), "mdb_stat");
-    if (stats.ms_entries != 0) {
-      throw CorruptError("cache predates format versioning");
-    }
-    val = to_val(kFormat);
-    mdb_check(mdb_put(txn, meta, &key, &val, 0), "mdb_put format");
   }
 
   // only safe with the writer lock
@@ -599,6 +591,7 @@ auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
   if (impl->dir_fd < 0) {
     sys_err("open " + dir);
   }
+  const std::scoped_lock lock(*impl);
   const std::string idx_dir = dir + "/index";
   if (mkdir(idx_dir.c_str(), kDirMode) < 0 && errno != EEXIST) {
     sys_err("mkdir " + idx_dir);
@@ -619,35 +612,20 @@ auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
   if (fcntl(data_fd, F_SETFD, FD_CLOEXEC) < 0) {
     sys_err("set close-on-exec on " + idx_dir);
   }
-  MDB_txn *txn = nullptr;
-  begin_write(impl->env, &txn);
-  uint64_t gen = 0;
-  try {
-    mdb_check(mdb_dbi_open(txn, "blobs", MDB_CREATE, &impl->blobs), "dbi_open");
-    mdb_check(mdb_dbi_open(txn, "meta", MDB_CREATE, &impl->meta), "dbi_open");
-    impl->check_format(txn);
-    gen = impl->read_gen(txn);
-  } catch (...) {
-    mdb_txn_abort(txn);
-    throw;
+  WriteTxn txn(impl->env, nullptr);
+  MDB_stat stats;
+  mdb_check(mdb_env_stat(impl->env, &stats), "env_stat");
+  mdb_check(mdb_dbi_open(txn.get(), "blobs", MDB_CREATE, &impl->blobs),
+            "dbi_open");
+  mdb_check(mdb_dbi_open(txn.get(), "meta", MDB_CREATE, &impl->meta),
+            "dbi_open");
+  if (stats.ms_entries == 0) { // nothing was ever committed
+    impl->mapping_for(0, true);
+    impl->write_gen(txn.get(), 0);
   }
-  mdb_check(mdb_txn_commit(txn), "txn_commit");
-
-  const std::string lock = dir + "/lock";
-  impl->lock_fd = open_file(lock, O_RDWR | O_CREAT | O_CLOEXEC);
-  if (impl->lock_fd < 0) {
-    sys_err("open " + lock);
-  }
-
-  if (flock(impl->lock_fd, LOCK_EX | LOCK_NB) == 0) {
-    // a compaction may have ended since the read above
-    gen = impl->read_gen(ReadTxn(impl->env, nullptr).get());
-    impl->cleanup_orphans(gen);
-    impl->unlock_writer();
-  }
-  if (!impl->mapping_for(gen, true)) {
-    throw std::runtime_error("cannot map pack");
-  }
+  const uint64_t gen = impl->live_pack(txn.get())->gen;
+  txn.commit();
+  impl->cleanup_orphans(gen);
 
   return std::unique_ptr<PackCas>(new PackCas(std::move(impl)));
 }
@@ -832,9 +810,9 @@ void PackCas::compact(const std::function<std::optional<HashSet>()> &mark) {
     mdb_check(mdb_env_sync(impl.env, 1), "env_sync");
 
     unlink(impl.pack_path(gen).c_str());
-    impl.mapping_for(gen + 1, true);
+    impl.mapping_for(gen + 1, false);
     impl.committed_end = impl.end = new_off;
-    impl.unlock_writer();
+    impl.unlock();
   } catch (...) {
     if (new_fd >= 0) {
       close(new_fd);
@@ -842,7 +820,7 @@ void PackCas::compact(const std::function<std::optional<HashSet>()> &mark) {
     }
     // not abort_batch(): the sweep appends to no pack, so there is none to cut
     mdb_txn_abort(impl.wtxn.exchange(nullptr));
-    impl.unlock_writer();
+    impl.unlock();
     throw;
   }
 }

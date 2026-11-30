@@ -61,7 +61,7 @@ for v in $versions; do
   export XDG_CACHE_HOME="$work/cache-plugin-$v"
   plugin_hash=$("$nixbin" eval "${common[@]}" --plugin-files "$plugin" --expr "$expr")
 
-  [[ -e "$XDG_CACHE_HOME/nix/tarmac/pack.0" ]] || {
+  [[ -e "$XDG_CACHE_HOME/nix/tarmac/v3/pack.0" ]] || {
     echo "FAIL $v: plugin store not populated" >&2
     exit 1
   }
@@ -185,7 +185,7 @@ for v in $versions; do
     --plugin-files "$plugin" --eval-store "$evalstore")
 
   drv=$("$nixbin" eval "${common[@]}" --raw --expr "($buildexpr).drvPath")
-  [[ -e $work/evalstore-$v/pack.0 ]] || {
+  [[ -e $work/evalstore-$v/v3/pack.0 ]] || {
     echo "FAIL evalstore $v: store not populated" >&2
     exit 1
   }
@@ -215,8 +215,9 @@ for v in $versions; do
   # records copied without their blobs, as after a GC: the .drv is invalid
   # and its record dropped
   mdb=$(nix build --no-link --print-out-paths nixpkgs#lmdb.bin)/bin
-  mkdir -p "$work/collected-$v/index"
-  "$mdb/mdb_dump" -s meta "$work/evalstore-$v/index" | "$mdb/mdb_load" -s meta "$work/collected-$v/index"
+  mkdir -p "$work/collected-$v/v3/index"
+  touch "$work/collected-$v/v3/pack.0"
+  "$mdb/mdb_dump" -s meta "$work/evalstore-$v/v3/index" | "$mdb/mdb_load" -s meta "$work/collected-$v/v3/index"
   collected=(--plugin-files "$plugin" --store "tarmac://$work/collected-$v")
   invalid=$("$nixbin-store" "${collected[@]}" --check-validity --print-invalid "$drv" "${drv%.drv}-x.drv")
   [[ $invalid == "$drv"$'\n'"${drv%.drv}-x.drv" &&

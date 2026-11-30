@@ -11,6 +11,11 @@
 #include <unordered_map>
 #include <unordered_set>
 
+// The directory that a cache lives in, inside the one the user names. Bump it
+// when IndexEntry, the pack encoding or the locking changes: a plugin that
+// does not know the new rules then keeps to its own files.
+constexpr const char *kCacheVersion = "v3";
+
 auto blake3_hash(std::string_view data) -> std::string;
 
 struct CorruptError : std::runtime_error {

@@ -54,7 +54,9 @@ and a single hash pass overlap the download.
 ## The cache
 
 Everything lives in one content-addressed packfile in
-`~/.cache/nix/tarmac`, shared by the fetcher and the eval store.
+`~/.cache/nix/tarmac/v3`, shared by the fetcher and the eval store. Files
+beside `v3` there, or in a store's directory, are from older versions and can
+be deleted.
 Identical content is stored once, no matter which feature wrote it.
 Entries unused for 30 days are garbage collected automatically. If
 the cache is detected as corrupt it is wiped and everything
