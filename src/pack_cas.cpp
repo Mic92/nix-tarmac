@@ -322,6 +322,8 @@ struct PackCas::Impl {
   MDB_dbi blobs{};
   MDB_dbi meta{};
   int lock_fd = -1;
+  // the last thing lock_writer() did was fail to get the lock
+  mutable bool lock_denied = false;
 
   std::mutex map_mu;
   std::shared_ptr<Mapping> cur;
@@ -449,10 +451,20 @@ struct PackCas::Impl {
   }
 
   void lock_writer() const {
+    (void)lock_writer([] { return false; });
+  }
+
+  // false, without the lock, once done() says there is no more need of it
+  template <typename Done> auto lock_writer(Done done) const -> bool {
     for (std::chrono::milliseconds waited{0};; waited += kLockPoll) {
-      if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
-        return;
+      lock_denied = false;
+      if (done()) {
+        return false;
       }
+      if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
+        return true;
+      }
+      lock_denied = true;
       if (errno != EWOULDBLOCK) {
         sys_err("flock");
       }
@@ -616,7 +628,9 @@ auto PackCas::open(const std::string &dir) -> std::unique_ptr<PackCas> {
       if (impl->dir_fd >= 0 && !names_dir(dir, impl->dir_fd)) {
         continue;
       }
-      if (reset) {
+      // A wait for the writer lock that failed says nothing about the cache
+      // either, which is the lock's holder's to write: remove nothing.
+      if (reset || impl->lock_denied) {
         throw;
       }
       reset = true;
@@ -668,13 +682,20 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
     sys_err("open " + lock);
   }
 
+  // A pack is created under the writer lock alone, here as in a batch and a
+  // compaction, so that no two handles on one lock file create one name at
+  // once. An open that does not get the lock waits for it, or for the pack
+  // that its holder creates.
   if (flock(impl->lock_fd, LOCK_EX | LOCK_NB) == 0) {
     impl->cleanup_orphans(gen);
-    impl->unlock_writer();
+  } else if (!impl->lock_writer(
+                 [&] { return impl->mapping_for(gen, false) != nullptr; })) {
+    return;
   }
   if (!impl->mapping_for(gen, true)) {
     throw std::runtime_error("cannot map pack");
   }
+  impl->unlock_writer();
 }
 
 auto PackCas::put(std::string_view data) -> std::string {
