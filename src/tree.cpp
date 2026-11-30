@@ -522,7 +522,7 @@ void TreeStore::touchRoot(const std::string &root, bool tree) {
     return; // steady state: cache hits write nothing
   }
   const std::scoped_lock lock(touch_mutex_);
-  pending_touch_.try_emplace(key, now);
+  pending_touch_.try_emplace(key, be64(now));
 }
 
 TreeStore::~TreeStore() {
@@ -538,14 +538,12 @@ void TreeStore::sync() {
 }
 
 void TreeStore::flush_touches() {
-  std::unordered_map<std::string, uint64_t> batch;
+  std::unordered_map<std::string, std::string> batch;
   {
     const std::scoped_lock lock(touch_mutex_);
     batch.swap(pending_touch_);
   }
-  for (const auto &[key, stamp] : batch) {
-    cas_->meta_put(key, be64(stamp));
-  }
+  cas_->meta_put(batch);
 }
 
 auto TreeStore::expire_roots(std::string_view prefix, uint64_t now) -> size_t {

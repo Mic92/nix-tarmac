@@ -28,6 +28,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -786,11 +787,21 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
 }
 
 void PackCas::meta_put(std::string_view key, std::string_view val) {
+  meta_put({{std::string(key), std::string(val)}});
+}
+
+void PackCas::meta_put(
+    const std::unordered_map<std::string, std::string> &records) {
+  if (records.empty()) {
+    return;
+  }
   auto &impl = *impl_;
   WriteTxn txn(impl.env, impl.batch_txn());
-  MDB_val mkey = to_val(key);
-  MDB_val mval = to_val(val);
-  mdb_check(mdb_put(txn.get(), impl.meta, &mkey, &mval, 0), "mdb_put meta");
+  for (const auto &[key, val] : records) {
+    MDB_val mkey = to_val(key);
+    MDB_val mval = to_val(val);
+    mdb_check(mdb_put(txn.get(), impl.meta, &mkey, &mval, 0), "mdb_put meta");
+  }
   txn.commit();
 }
 

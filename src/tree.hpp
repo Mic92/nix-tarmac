@@ -84,7 +84,7 @@ private:
   std::unique_ptr<PackCas> cas_;
   // deferred so read paths never open a write txn
   std::mutex touch_mutex_;
-  std::unordered_map<std::string, uint64_t> pending_touch_;
+  std::unordered_map<std::string, std::string> pending_touch_;
   uint64_t ttl_ns_;
   uint64_t gc_interval_ns_;
   uint64_t touch_interval_ns_;
