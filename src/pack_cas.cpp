@@ -189,12 +189,9 @@ public:
   auto operator=(const WriteTxn &) -> WriteTxn & = delete;
   auto operator=(WriteTxn &&) -> WriteTxn & = delete;
   [[nodiscard]] auto get() const -> MDB_txn * { return txn_; }
-  void commit() {
-    if (owned_) {
-      MDB_txn *txn = txn_;
-      txn_ = nullptr;
-      mdb_check(mdb_txn_commit(txn), "txn_commit");
-    }
+  // for Impl::check_flush()
+  [[nodiscard]] auto commit() -> int {
+    return owned_ ? mdb_txn_commit(std::exchange(txn_, nullptr)) : MDB_SUCCESS;
   }
 
 private:
@@ -518,6 +515,35 @@ struct PackCas::Impl {
     }
   }
 
+  // LMDB's own codes are negative, so any errno counts as a failed flush. The
+  // kernel reports one only once: a later flush can succeed without the lost
+  // pages.
+  void check_flush(int res, const char *what) {
+    if (res > 0) {
+      try {
+        poison();
+      } catch (const std::exception &err) {
+        throw std::runtime_error(std::string(what) + ": " + mdb_strerror(res) +
+                                 "; cannot mark the cache: " + err.what());
+      }
+    }
+    mdb_check(res, what);
+  }
+
+  // synced: a crash must not bring the cache back without its mark
+  void poison() const {
+    const int fd = open_at(dir_fd, kMark, O_WRONLY | O_CREAT | O_CLOEXEC);
+    if (fd < 0) {
+      sys_err("open " + dir + "/" + kMark);
+    }
+    const int res = fsync(fd);
+    close(fd);
+    if (res < 0) {
+      sys_err("fsync " + dir + "/" + kMark);
+    }
+    sync_dir();
+  }
+
   // for a write by itself; one inside a batch has the lock already
   [[nodiscard]] auto lock_lone_write() -> std::unique_lock<Impl> {
     if (batch_txn() != nullptr) {
@@ -568,7 +594,7 @@ struct PackCas::Impl {
         sys_err("fdatasync pack");
       }
       // LMDB frees the txn even when the commit fails
-      mdb_check(mdb_txn_commit(wtxn.exchange(nullptr)), "txn_commit");
+      check_flush(mdb_txn_commit(wtxn.exchange(nullptr)), "txn_commit");
     } catch (...) {
       abort_batch();
       throw;
@@ -766,7 +792,7 @@ void PackCas::open_index(Impl &impl) {
     throw CorruptError("lock.mdb was removed");
   }
   const uint64_t gen = impl.live_pack(txn.get())->gen;
-  txn.commit();
+  impl.check_flush(txn.commit(), "txn_commit");
   impl.cleanup_orphans(gen);
 }
 
@@ -875,16 +901,10 @@ void PackCas::sync() {
   if (impl_->wtxn != nullptr) {
     impl_->commit_batch();
   }
-  mdb_check(mdb_env_sync(impl_->env, 1), "env_sync");
+  impl_->check_flush(mdb_env_sync(impl_->env, 1), "env_sync");
 }
 
-void PackCas::poison() {
-  const int fd = open_at(impl_->dir_fd, kMark, O_WRONLY | O_CREAT | O_CLOEXEC);
-  if (fd < 0) {
-    sys_err("open " + impl_->dir + "/" + kMark);
-  }
-  close(fd);
-}
+void PackCas::poison() { impl_->poison(); }
 
 auto PackCas::pack_size() -> uint64_t { return impl_->current()->file_size(); }
 
@@ -954,10 +974,10 @@ void PackCas::compact(const std::function<std::optional<HashSet>()> &mark) {
     }
     impl.write_gen(txn, gen + 1);
     // LMDB frees the txn even when the commit fails
-    mdb_check(mdb_txn_commit(impl.wtxn.exchange(nullptr)), "txn_commit");
+    impl.check_flush(mdb_txn_commit(impl.wtxn.exchange(nullptr)), "txn_commit");
     close(new_fd);
     new_fd = -1; // the index names the new pack now: keep it from here on
-    mdb_check(mdb_env_sync(impl.env, 1), "env_sync");
+    impl.check_flush(mdb_env_sync(impl.env, 1), "env_sync");
 
     unlinkat(impl.dir_fd, Impl::pack_name(gen).c_str(), 0);
     impl.mapping_for(gen + 1, false);
@@ -992,7 +1012,7 @@ void PackCas::meta_put(
     MDB_val mval = to_val(val);
     mdb_check(mdb_put(txn.get(), impl.meta, &mkey, &mval, 0), "mdb_put meta");
   }
-  txn.commit();
+  impl.check_flush(txn.commit(), "txn_commit");
 }
 
 auto PackCas::meta_get(std::string_view key, std::string &out) -> bool {
@@ -1018,7 +1038,7 @@ void PackCas::meta_del(std::string_view key) {
   if (res != MDB_NOTFOUND) {
     mdb_check(res, "mdb_del meta");
   }
-  txn.commit();
+  impl.check_flush(txn.commit(), "txn_commit");
 }
 
 void PackCas::meta_scan(

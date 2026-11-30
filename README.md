@@ -59,8 +59,8 @@ beside `v3` there, or in a store's directory, are from older versions and can
 be deleted.
 Identical content is stored once, no matter which feature wrote it.
 Entries unused for 30 days are garbage collected automatically. If
-the cache is detected as corrupt it is wiped and everything
-regenerates on the next run.
+the cache is detected as corrupt, or a write to its index failed, it is
+wiped and everything regenerates on the next run.
 
 ## Eval store
 
