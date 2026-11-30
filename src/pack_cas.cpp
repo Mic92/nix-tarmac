@@ -16,6 +16,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -65,15 +66,43 @@ constexpr auto kLockPoll = std::chrono::milliseconds(50);
 constexpr int kMaxGenerationRetries = 8;
 constexpr size_t kMinCompressSize = 64;
 constexpr std::string_view kPackPrefix = "pack.";
+constexpr const char *kMark = "poison";
 
 [[noreturn]] void sys_err(const std::string &what) {
   throw std::system_error(errno, std::generic_category(), what);
 }
 
+// LMDB's own codes are negative, an errno is positive
+struct LmdbError : std::runtime_error {
+  int code;
+  LmdbError(const std::string &what, int res)
+      : std::runtime_error(what), code(res) {}
+};
+
 void mdb_check(int res, const char *what) {
-  if (res != MDB_SUCCESS) {
-    throw std::runtime_error(std::string(what) + ": " + mdb_strerror(res));
+  if (res == MDB_SUCCESS) {
+    return;
   }
+  const std::string msg = std::string(what) + ": " + mdb_strerror(res);
+  switch (res) {
+  case MDB_INVALID:
+  case MDB_CORRUPTED:
+  case MDB_PAGE_NOTFOUND:
+  case MDB_CURSOR_FULL: // the tree is too deep to be one of LMDB's
+    throw CorruptError(msg);
+  default:
+    throw LmdbError(msg, res);
+  }
+}
+
+// Whether an open that failed so needs a new index. It reads a fresh
+// environment and writes no page to a sound index, so LMDB's codes of limits
+// and misuse mean damage too, but not that another LMDB made the index.
+auto is_damage(const std::runtime_error &err) -> bool {
+  const auto *lmdb = dynamic_cast<const LmdbError *>(&err);
+  return dynamic_cast<const CorruptError *>(&err) != nullptr ||
+         (lmdb != nullptr && lmdb->code < 0 &&
+          lmdb->code != MDB_VERSION_MISMATCH);
 }
 
 // A process killed inside a read txn leaves its reader slot behind, and LMDB
@@ -284,6 +313,23 @@ auto open_file(const std::string &path, int flags) -> int {
   return ::open(path.c_str(), flags, kFileMode);
 }
 
+auto open_at(int dir_fd, const std::string &name, int flags) -> int {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat(2) is variadic
+  return ::openat(dir_fd, name.c_str(), flags, kFileMode);
+}
+
+// Whether path still names the file that fd is. If not, another file is there
+// or none: fd keeps its inode number from being used again.
+auto is_at(int fd, const std::string &path) -> bool {
+  struct stat opened{};
+  struct stat named{};
+  if (fstat(fd, &opened) < 0 ||
+      (stat(path.c_str(), &named) < 0 && errno != ENOENT)) {
+    sys_err("stat " + path);
+  }
+  return opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+}
+
 } // namespace
 
 struct PackCas::Impl {
@@ -292,6 +338,7 @@ struct PackCas::Impl {
   MDB_dbi blobs{};
   MDB_dbi meta{};
   int dir_fd = -1;
+  std::mutex threads; // with the flock: threads share dir_fd
 
   std::mutex map_mu;
   std::shared_ptr<Mapping> cur;
@@ -332,8 +379,9 @@ struct PackCas::Impl {
     }
   }
 
-  [[nodiscard]] auto pack_path(uint64_t gen) const -> std::string {
-    return dir + "/" + std::string(kPackPrefix) + std::to_string(gen);
+  // opened through dir_fd: dir may name another directory by now
+  static auto pack_name(uint64_t gen) -> std::string {
+    return std::string(kPackPrefix) + std::to_string(gen);
   }
 
   [[nodiscard]] auto read_gen(MDB_txn *txn) const -> uint64_t {
@@ -363,18 +411,21 @@ struct PackCas::Impl {
     auto mapping = std::make_shared<Mapping>();
     mapping->gen = gen;
     const int flags = O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0);
-    mapping->pack_fd = open_file(pack_path(gen), flags);
+    mapping->pack_fd = open_at(dir_fd, pack_name(gen), flags);
     if (mapping->pack_fd < 0) {
       if (!create && errno == ENOENT) {
         return nullptr;
       }
-      sys_err("open " + pack_path(gen));
+      sys_err("open " + dir + "/" + pack_name(gen));
+    }
+    if (!create) {
+      check_live(); // the name may be a later index's
     }
     mapping->size = mapping->file_size();
     void *base =
         mmap(nullptr, kMapSize, PROT_READ, MAP_SHARED, mapping->pack_fd, 0);
     if (base == MAP_FAILED) {
-      sys_err("mmap pack");
+      sys_err("mmap " + dir + "/" + pack_name(gen));
     }
     mapping->base = static_cast<char *>(base);
     return mapping;
@@ -422,20 +473,27 @@ struct PackCas::Impl {
   // The writer lock: the directory's own, which nobody can take away as long
   // as a file is in it. Unlike lock_writer() it waits without a bound, as LMDB
   // does.
-  void lock() const {
+  void lock() {
+    std::unique_lock guard(threads);
     while (flock(dir_fd, LOCK_EX) < 0) {
       if (errno != EINTR) {
         sys_err("flock");
       }
     }
+    (void)guard.release();
   }
 
   // not left to close(): a forked child has the lock as well
-  void unlock() const { flock(dir_fd, LOCK_UN); }
+  void unlock() {
+    flock(dir_fd, LOCK_UN);
+    threads.unlock();
+  }
 
-  void lock_writer() const {
+  void lock_writer() {
+    std::unique_lock guard(threads);
     for (std::chrono::milliseconds waited{0};; waited += kLockPoll) {
       if (flock(dir_fd, LOCK_EX | LOCK_NB) == 0) {
+        (void)guard.release();
         return;
       }
       if (errno != EWOULDBLOCK) {
@@ -449,9 +507,31 @@ struct PackCas::Impl {
     }
   }
 
+  // Under the writer lock, which a reset takes, the answer stays true.
+  void check_live() const {
+    mdb_filehandle_t data_fd = -1;
+    mdb_check(mdb_env_get_fd(env, &data_fd), "env_get_fd");
+    if (!is_at(data_fd, dir + "/index/data.mdb")) {
+      throw std::runtime_error("the cache at " + dir +
+                               " was reset after this process opened it; "
+                               "restart the process");
+    }
+  }
+
+  // for a write by itself; one inside a batch has the lock already
+  [[nodiscard]] auto lock_lone_write() -> std::unique_lock<Impl> {
+    if (batch_txn() != nullptr) {
+      return {};
+    }
+    std::unique_lock lock(*this);
+    check_live();
+    return lock;
+  }
+
   void begin_batch() {
     lock_writer();
     try {
+      check_live();
       MDB_txn *txn = nullptr;
       begin_write(env, &txn);
       writer_thread = std::this_thread::get_id();
@@ -543,6 +623,7 @@ struct PackCas::Impl {
         return true;
       }
     }
+    check_live();
     throw std::runtime_error("pack generation churn");
   }
 
@@ -563,7 +644,7 @@ struct PackCas::Impl {
         continue;
       }
       if (gen != live_gen) {
-        unlink(entry.path().c_str());
+        unlinkat(dir_fd, name.c_str(), 0);
       }
     }
   }
@@ -575,59 +656,118 @@ PackCas::~PackCas() = default;
 
 auto PackCas::open(const std::string &dir) -> std::unique_ptr<PackCas> {
   try {
-    return open_once(dir);
-  } catch (const std::exception &) {
-    std::error_code err;
-    std::filesystem::remove_all(dir, err);
-    return open_once(dir);
+    // Each round more means that somebody moved or removed the directory
+    // meanwhile: an open descriptor pins its inode number.
+    for (;;) {
+      if (auto cas = open_once(dir)) {
+        return cas;
+      }
+    }
+  } catch (const std::exception &err) {
+    throw std::runtime_error(
+        "cannot open the cache at " + dir + ": " + err.what() +
+        "; if this stays, remove the directory to start a new cache");
   }
 }
 
+// null if there is a new directory to open: this one was moved away or removed
+// meanwhile, or is corrupt and we moved it away
 auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
   auto impl = std::make_unique<Impl>();
   impl->dir = dir;
   std::filesystem::create_directories(dir);
   impl->dir_fd = open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (impl->dir_fd < 0) {
+    if (errno == ENOENT) {
+      return nullptr;
+    }
     sys_err("open " + dir);
   }
-  const std::scoped_lock lock(*impl);
-  const std::string idx_dir = dir + "/index";
-  if (mkdir(idx_dir.c_str(), kDirMode) < 0 && errno != EEXIST) {
-    sys_err("mkdir " + idx_dir);
+  std::unique_lock lock(*impl);
+  if (!is_at(impl->dir_fd, dir)) {
+    return nullptr;
   }
+  const std::string replaced = dir + ".reset";
+  std::error_code ignored; // a rename onto what is left will say it
+  std::filesystem::remove_all(replaced, ignored);
+  const bool fresh = mkdirat(impl->dir_fd, "index", kDirMode) == 0;
+  if (!fresh && errno == ENOENT) {
+    return nullptr;
+  }
+  if (!fresh && errno != EEXIST) {
+    sys_err("mkdir " + dir + "/index");
+  }
+  try {
+    if (!fresh && std::filesystem::exists(dir + "/" + kMark)) {
+      throw CorruptError("marked as corrupt");
+    }
+    open_index(*impl);
+  } catch (const std::runtime_error &err) {
+    if (!is_at(impl->dir_fd, dir)) { // what failed is not what we locked
+      return nullptr;
+    }
+    if (fresh || !is_damage(err)) {
+      throw;
+    }
+    if (rename(dir.c_str(), replaced.c_str()) < 0) {
+      sys_err(std::string(err.what()) + "; rename " + dir);
+    }
+    lock.unlock(); // a terminal can block
+    std::fprintf(stderr,
+                 "nix-tarmac: the cache at %s was corrupt (%s); starting a "
+                 "new one\n",
+                 dir.c_str(), err.what());
+    return nullptr;
+  }
+  return std::unique_ptr<PackCas>(new PackCas(std::move(impl)));
+}
 
-  mdb_check(mdb_env_create(&impl->env), "env_create");
-  mdb_check(mdb_env_set_mapsize(impl->env, kIndexMapSize), "set_mapsize");
-  mdb_check(mdb_env_set_maxdbs(impl->env, kNumDbs), "set_maxdbs");
+void PackCas::open_index(Impl &impl) {
+  const std::string idx_dir = impl.dir + "/index";
+
+  mdb_check(mdb_env_create(&impl.env), "env_create");
+  mdb_check(mdb_env_set_mapsize(impl.env, kIndexMapSize), "set_mapsize");
+  mdb_check(mdb_env_set_maxdbs(impl.env, kNumDbs), "set_maxdbs");
+  // LMDB looks for readers in lock.mdb. A running rm -r can take that file
+  // first, even just before LMDB opens it, and LMDB makes another. A writer
+  // would then reuse pages that a reader still uses. So look twice.
+  const std::string readers = idx_dir + "/lock.mdb";
+  struct stat before{};
+  struct stat after{};
+  (void)stat(readers.c_str(), &before);
   // NOMETASYNC flushes a commit's pages before its meta page: a crash may
   // undo the last commit but cannot corrupt the index
-  mdb_check(mdb_env_open(impl->env, idx_dir.c_str(),
+  mdb_check(mdb_env_open(impl.env, idx_dir.c_str(),
                          MDB_NOMETASYNC | MDB_WRITEMAP | MDB_NOTLS, kFileMode),
             "env_open");
+  (void)stat(readers.c_str(), &after);
+  // the index was opened by path, a pack is not
+  if (!is_at(impl.dir_fd, impl.dir)) {
+    throw std::runtime_error("the directory was replaced");
+  }
   // LMDB sets close-on-exec on its other files, but not on the data file
   mdb_filehandle_t data_fd = -1;
-  mdb_check(mdb_env_get_fd(impl->env, &data_fd), "env_get_fd");
+  mdb_check(mdb_env_get_fd(impl.env, &data_fd), "env_get_fd");
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
   if (fcntl(data_fd, F_SETFD, FD_CLOEXEC) < 0) {
     sys_err("set close-on-exec on " + idx_dir);
   }
-  WriteTxn txn(impl->env, nullptr);
+  WriteTxn txn(impl.env, nullptr);
   MDB_stat stats;
-  mdb_check(mdb_env_stat(impl->env, &stats), "env_stat");
-  mdb_check(mdb_dbi_open(txn.get(), "blobs", MDB_CREATE, &impl->blobs),
+  mdb_check(mdb_env_stat(impl.env, &stats), "env_stat");
+  mdb_check(mdb_dbi_open(txn.get(), "blobs", MDB_CREATE, &impl.blobs),
             "dbi_open");
-  mdb_check(mdb_dbi_open(txn.get(), "meta", MDB_CREATE, &impl->meta),
+  mdb_check(mdb_dbi_open(txn.get(), "meta", MDB_CREATE, &impl.meta),
             "dbi_open");
   if (stats.ms_entries == 0) { // nothing was ever committed
-    impl->mapping_for(0, true);
-    impl->write_gen(txn.get(), 0);
+    impl.mapping_for(0, true);
+    impl.write_gen(txn.get(), 0);
+  } else if (before.st_ino != after.st_ino) {
+    throw CorruptError("lock.mdb was removed");
   }
-  const uint64_t gen = impl->live_pack(txn.get())->gen;
+  const uint64_t gen = impl.live_pack(txn.get())->gen;
   txn.commit();
-  impl->cleanup_orphans(gen);
-
-  return std::unique_ptr<PackCas>(new PackCas(std::move(impl)));
+  impl.cleanup_orphans(gen);
 }
 
 auto PackCas::put(std::string_view data) -> std::string {
@@ -737,6 +877,14 @@ void PackCas::sync() {
   mdb_check(mdb_env_sync(impl_->env, 1), "env_sync");
 }
 
+void PackCas::poison() {
+  const int fd = open_at(impl_->dir_fd, kMark, O_WRONLY | O_CREAT | O_CLOEXEC);
+  if (fd < 0) {
+    sys_err("open " + impl_->dir + "/" + kMark);
+  }
+  close(fd);
+}
+
 auto PackCas::pack_size() -> uint64_t { return impl_->current()->file_size(); }
 
 void PackCas::compact(const std::function<std::optional<HashSet>()> &mark) {
@@ -744,7 +892,7 @@ void PackCas::compact(const std::function<std::optional<HashSet>()> &mark) {
   sync();
   impl.begin_batch();
   int new_fd = -1;
-  std::string new_path;
+  std::string new_pack;
   try {
     const auto live = mark();
     if (!live) {
@@ -755,10 +903,11 @@ void PackCas::compact(const std::function<std::optional<HashSet>()> &mark) {
     const uint64_t gen = impl.read_gen(txn);
     auto mapping = impl.current();
 
-    new_path = impl.pack_path(gen + 1);
-    new_fd = open_file(new_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC);
+    new_pack = Impl::pack_name(gen + 1);
+    new_fd =
+        open_at(impl.dir_fd, new_pack, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC);
     if (new_fd < 0) {
-      sys_err("open " + new_path);
+      sys_err("open " + impl.dir + "/" + new_pack);
     }
 
     MDB_cursor *cursor = nullptr;
@@ -809,14 +958,14 @@ void PackCas::compact(const std::function<std::optional<HashSet>()> &mark) {
     new_fd = -1; // the index names the new pack now: keep it from here on
     mdb_check(mdb_env_sync(impl.env, 1), "env_sync");
 
-    unlink(impl.pack_path(gen).c_str());
+    unlinkat(impl.dir_fd, Impl::pack_name(gen).c_str(), 0);
     impl.mapping_for(gen + 1, false);
     impl.committed_end = impl.end = new_off;
     impl.unlock();
   } catch (...) {
     if (new_fd >= 0) {
       close(new_fd);
-      unlink(new_path.c_str());
+      unlinkat(impl.dir_fd, new_pack.c_str(), 0);
     }
     // not abort_batch(): the sweep appends to no pack, so there is none to cut
     mdb_txn_abort(impl.wtxn.exchange(nullptr));
@@ -835,6 +984,7 @@ void PackCas::meta_put(
     return;
   }
   auto &impl = *impl_;
+  const auto lock = impl.lock_lone_write();
   WriteTxn txn(impl.env, impl.batch_txn());
   for (const auto &[key, val] : records) {
     MDB_val mkey = to_val(key);
@@ -860,6 +1010,7 @@ auto PackCas::meta_get(std::string_view key, std::string &out) -> bool {
 
 void PackCas::meta_del(std::string_view key) {
   auto &impl = *impl_;
+  const auto lock = impl.lock_lone_write();
   WriteTxn txn(impl.env, impl.batch_txn());
   MDB_val mkey = to_val(key);
   const int res = mdb_del(txn.get(), impl.meta, &mkey, nullptr);

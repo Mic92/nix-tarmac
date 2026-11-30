@@ -12,21 +12,16 @@
 
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <system_error>
-#include <utility>
 
 struct Ctx {
   std::mutex mutex; // single writer; reads are lock-free
-  std::string dir;
   TreeStore store;
 
-  explicit Ctx(std::string directory)
-      : dir(std::move(directory)), store(openHealed(dir)) {
+  explicit Ctx(const std::string &dir) : store(PackCas::open(dir)) {
     collectGarbage();
   }
 
@@ -39,16 +34,14 @@ struct Ctx {
     }
   }
 
-  static auto openHealed(const std::string &dir) -> std::unique_ptr<PackCas> {
-    std::error_code err;
-    if (std::filesystem::exists(dir + "/poison", err)) {
-      std::filesystem::remove_all(dir, err);
+  // likewise: the caller reports the corruption, or downloads again
+  void poison() {
+    try {
+      store.cas().poison();
+    } catch (const std::exception &err) {
+      nix::warn("nix-tarmac: cannot mark the corrupt cache: %s", err.what());
     }
-    std::filesystem::create_directories(dir, err);
-    return PackCas::open(dir);
   }
-
-  void poison() const { std::ofstream(dir + "/poison") << "corrupt\n"; }
 
   static auto defaultDir() -> std::string {
     return (nix::getCacheDir() / "tarmac").string();

@@ -4,6 +4,7 @@
 #include "pack_cas.hpp"
 
 #include <fcntl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cassert>
@@ -109,6 +110,34 @@ int main(int argc, char **argv) {
     std::string out;
     assert(cas->get(h, out) && out == "fresh start");
     printf("self-heal ok\n");
+  }
+
+  // another process resets the cache: the old handle can read, but not write
+  {
+    std::string dir4 = dir + "/reset";
+    auto old = PackCas::open(dir4);
+    std::string h = old->put("old");
+    old->sync();
+    // LMDB reads this magic number only when it opens the index
+    int fd = open((dir4 + "/index/data.mdb").c_str(), O_WRONLY);
+    assert(fd >= 0 && pwrite(fd, "junk", 4, 16) == 4);
+    close(fd);
+    pid_t pid = fork();
+    if (pid == 0) {
+      (void) PackCas::open(dir4);
+      _exit(0);
+    }
+    int st;
+    assert(waitpid(pid, &st, 0) == pid && st == 0);
+    bool refused = false;
+    try {
+      (void) old->put("lost");
+    } catch (const std::runtime_error &) {
+      refused = true;
+    }
+    std::string out;
+    assert(refused && old->get(h, out) && out == "old");
+    printf("reset ok\n");
   }
   return 0;
 }

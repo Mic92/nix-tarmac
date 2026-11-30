@@ -277,7 +277,7 @@ struct FastTarballInputScheme : nix::fetchers::InputScheme {
     if (cached && !cached->expired) {
       info = cached->value;
     } else {
-      info = download(settings, url, cached);
+      info = healing([&] { return download(settings, url, cached); });
       settings.getCache()->upsert(key, info);
     }
 

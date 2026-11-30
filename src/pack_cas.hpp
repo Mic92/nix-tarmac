@@ -27,8 +27,11 @@ struct CorruptError : std::runtime_error {
 // under an flock. Blobs are LZ4-compressed when that shrinks them; hashes
 // are over the raw content. compact() rewrites the pack as a new generation;
 // readers remap, old mappings stay mapped until close.
+// A reset moves the directory away and starts another. A handle opened before
+// can still read the packs that it has mapped, but its writes throw.
 class PackCas {
 public:
+  // waits for a running writer; resets a corrupt cache
   static auto open(const std::string &dir) -> std::unique_ptr<PackCas>;
   ~PackCas();
 
@@ -51,6 +54,9 @@ public:
   // flushed, a system crash can undo the last commit.
   void sync();
 
+  // the next open() resets the cache; throws if the mark cannot be made
+  void poison();
+
   auto pack_size() -> uint64_t;
   using HashSet = std::unordered_set<std::string>;
   // Keeps only the blobs that mark returns, or changes nothing if it returns
@@ -71,6 +77,7 @@ public:
 private:
   static auto open_once(const std::string &dir) -> std::unique_ptr<PackCas>;
   struct Impl;
+  static void open_index(Impl &impl);
   explicit PackCas(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 };
