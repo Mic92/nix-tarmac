@@ -17,6 +17,7 @@
 
 #include <cassert>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -155,9 +156,99 @@ bool stray_pack_removed(const std::string &dir) {
          std::filesystem::exists(dir + "/keep");
 }
 
+// damages the index as replace() does, with no other process
+void damage(const std::string &dir) {
+  const int fd = open((dir + "/index/data.mdb").c_str(), O_WRONLY);
+  assert(fd >= 0 && pwrite(fd, "junk", 4, 16) == 4);
+  close(fd);
+}
+
+// A reset moves the damaged cache to <dir>.reset and removes it there. What
+// a reset that was killed left under that name is removed first, so that
+// the move can be made.
+void stale_aside_removed(const std::string &dir) {
+  std::filesystem::create_directories(dir + ".reset/left");
+  store(*PackCas::open(dir), "old");
+  damage(dir);
+  assert(!PackCas::open(dir)->has(blake3_hash("old")));
+  assert(!std::filesystem::exists(dir + ".reset/left"));
+  assert(!std::filesystem::exists(dir + ".reset"));
+}
+
+// Where the cache cannot be renamed, here under a parent that is not
+// writable, a reset empties it in place and the open returns a new cache.
+// A process that may write anywhere renames it, and the row shows nothing.
+bool reset_in_place(const std::string &parent) {
+  const std::string dir = parent + "/cache";
+  store(*PackCas::open(dir), "old");
+  damage(dir);
+  std::filesystem::permissions(parent, std::filesystem::perms::owner_read |
+                                           std::filesystem::perms::owner_exec);
+  const bool threw = open_fails(dir);
+  std::filesystem::permissions(parent, std::filesystem::perms::owner_all);
+  return !threw && !PackCas::open(dir)->has(blake3_hash("old"));
+}
+
 #ifdef __linux__
 // the cache that another process resets when flock() is next called
 const std::string *overlap = nullptr;
+// the cache that is moved to <dir>.reset then, and another made in its place
+const std::string *moved = nullptr;
+// the cache whose reset is looked at when it calls rename()
+const std::string *moving = nullptr;
+// the directory that flock() last locked; whether that rename found it
+// locked, and found the cache whole under its new name
+ino_t locked_dir = 0;
+bool move_locked = false;
+bool move_whole = false;
+// the cache whose name is taken when PackCas next opens its directory
+const std::string *renamed = nullptr;
+// flock() fails on a directory, as where a directory cannot be locked
+bool no_dir_lock = false;
+// the cache whose directory cannot be opened, as without a permission for
+// it, and how often PackCas tried. The 100th try is let through, which ends
+// an open that tries for ever.
+const std::string *denied = nullptr;
+int denials = 0;
+
+// A second opener found the same cache damaged, and its reset comes when
+// the first has made a new cache at the path: the first's reset is placed
+// at the lock that the second's takes. The second must not remove the new
+// cache: it opens it.
+bool second_finder(const std::string &dir) {
+  store(*PackCas::open(dir), "old");
+  damage(dir);
+  overlap = &dir;
+  auto cas = PackCas::open(dir);
+  assert(overlap == nullptr);
+  return cas->has(blake3_hash("fresh")) && fresh_reads(dir, "fresh");
+}
+
+// A reset takes the name from the damaged cache with one rename, under a
+// lock of its directory. When the rename has returned, the path names
+// nothing and the cache is whole under the other name; the cache that
+// another process makes at the path then is not touched by the removal.
+bool moved_whole(const std::string &dir) {
+  store(*PackCas::open(dir), "old");
+  damage(dir);
+  locked_dir = 0;
+  moving = &dir;
+  auto cas = PackCas::open(dir);
+  return move_whole && cas->has(blake3_hash("fresh")) &&
+         fresh_reads(dir, "fresh");
+}
+
+// The name is taken from the cache while an open is under way that has its
+// directory, index and lock. The moved cache is whole and is not removed
+// here, as after a reset that was killed. The open must not return a handle
+// on it: the path names another cache.
+bool moved_under_open(const std::string &dir) {
+  store(*PackCas::open(dir), "old");
+  moved = &dir;
+  auto cas = PackCas::open(dir);
+  assert(moved == nullptr);
+  return cas->has(blake3_hash("fresh")) && !cas->has(blake3_hash("old"));
+}
 
 // Another process's reset lands inside an open that has opened the
 // directory: its pack is not found there, and the path names the other
@@ -262,6 +353,76 @@ bool wait_keeps_reset(const std::string &dir, int busy) {
   lock_calls = -1;
   return as_before;
 }
+
+// An opener that found the damage waits for the directory's lock as long as
+// PackCas waits for the writer lock, here behind a holder that never gives
+// it back. Then it throws, and removes nothing.
+bool reset_wait_ends(const std::string &dir) {
+  store(*PackCas::open(dir), "old");
+  damage(dir);
+  std::filesystem::create_directories(dir + "/keep");
+  count_lock(dir, 1 << 30, 0);
+  const bool threw = open_fails(dir);
+  lock_calls = -1;
+  return threw && std::filesystem::exists(dir + "/keep");
+}
+
+// Where the directory cannot be locked, a reset empties the cache in place,
+// with no rename of it, and the open returns a new cache.
+bool reset_unlocked(const std::string &dir) {
+  store(*PackCas::open(dir), "old");
+  damage(dir);
+  no_dir_lock = true;
+  moving = &dir;
+  const bool threw = open_fails(dir);
+  no_dir_lock = false;
+  const bool in_place = moving != nullptr;
+  moving = nullptr;
+  return !threw && in_place && !PackCas::open(dir)->has(blake3_hash("old"));
+}
+
+// The name is taken from the cache between an open's create_directories and
+// its open of the directory. The open does not fail: it makes a cache at
+// the path.
+bool renamed_before_open(const std::string &dir) {
+  store(*PackCas::open(dir), "old");
+  renamed = &dir;
+  const bool threw = open_fails(dir);
+  return renamed == nullptr && !threw &&
+         !PackCas::open(dir)->has(blake3_hash("old"));
+}
+
+// The directory's lock is held, and its holder's reset takes the name from
+// the cache while this opener waits for it: the rename and the new cache
+// are placed at the opener's first try for the lock, which fails as every
+// later one would. The wait ends at its next look, with no further try for
+// that lock, and the open returns the new cache.
+bool wait_ends_at_rename(const std::string &dir) {
+  store(*PackCas::open(dir), "old");
+  damage(dir);
+  moved = &dir;
+  count_lock(dir, 1 << 30, 0);
+  std::unique_ptr<PackCas> cas;
+  try {
+    cas = PackCas::open(dir);
+  } catch (const std::exception &) {
+  }
+  // the directory's lock once, and the new cache's writer lock once
+  const bool at_once = lock_calls == 2;
+  lock_calls = -1;
+  return moved == nullptr && at_once && cas && cas->has(blake3_hash("fresh"));
+}
+
+// The directory is there and cannot be opened, for a reason that lasts. The
+// open throws at the first failure: the two calls are made again only where
+// no directory was found.
+bool denied_dir_fails(const std::string &dir) {
+  denied = &dir;
+  denials = 0;
+  const bool threw = open_fails(dir);
+  denied = nullptr;
+  return threw && denials == 1;
+}
 #endif
 
 } // namespace
@@ -289,6 +450,23 @@ extern "C" __attribute__((visibility("default"))) int flock(int fd, int op) {
     overlap = nullptr;
     assert(replace(dir, 0));
   }
+  if (moved != nullptr) {
+    const std::string &dir = *moved;
+    moved = nullptr;
+    std::filesystem::rename(dir, dir + ".reset");
+    assert(in_child([&] {
+      lock_calls = -1;
+      store(*PackCas::open(dir), "fresh");
+      return true;
+    }));
+  }
+  struct stat held {};
+  const bool is_dir =
+      syscall(SYS_fstat, fd, &held) == 0 && S_ISDIR(held.st_mode);
+  if (no_dir_lock && is_dir) {
+    errno = ENOLCK;
+    return -1;
+  }
   if (lock_calls >= 0) {
     lock_calls++;
     if (pack_since == 0 && std::filesystem::exists(lock_pack)) {
@@ -305,9 +483,61 @@ extern "C" __attribute__((visibility("default"))) int flock(int fd, int op) {
       return -1;
     }
   }
-  return static_cast<int>(syscall(SYS_flock, fd, op));
+  const int res = static_cast<int>(syscall(SYS_flock, fd, op));
+  if (res == 0 && is_dir) {
+    locked_dir = held.st_ino;
+  }
+  return res;
 }
 } // namespace interposed
+
+// interposes PackCas's open(), under the name the headers give it here: the
+// one of the cache directory, which follows create_directories
+static int opened(const char *path, int flags, va_list args) {
+  const mode_t mode = (flags & O_CREAT) != 0 ? va_arg(args, mode_t) : 0;
+  if (renamed != nullptr && *renamed == path && (flags & O_DIRECTORY) != 0) {
+    const std::string dir = *renamed;
+    renamed = nullptr;
+    std::filesystem::rename(dir, dir + ".reset");
+  }
+  if (denied != nullptr && *denied == path && (flags & O_DIRECTORY) != 0 &&
+      ++denials < 100) {
+    errno = EACCES;
+    return -1;
+  }
+  return static_cast<int>(syscall(SYS_openat, AT_FDCWD, path, flags, mode));
+}
+extern "C" int open_large(const char *, int, ...) __asm__("open64");
+extern "C" int open_large(const char *path, int flags, ...) {
+  va_list args;
+  va_start(args, flags);
+  const int res = opened(path, flags, args);
+  va_end(args);
+  return res;
+}
+
+// interposes PackCas's rename(), under the name the headers give it here:
+// the reset's own, of the cache directory
+extern "C" __attribute__((visibility("default"))) int
+rename(const char *from, const char *to) noexcept {
+  struct stat named {};
+  const bool looked =
+      moving != nullptr && *moving == from && stat(from, &named) == 0;
+  const int res =
+      static_cast<int>(syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, 0));
+  if (looked) {
+    const std::string &dir = *moving;
+    moving = nullptr;
+    move_locked = named.st_ino == locked_dir;
+    move_whole = res == 0 && !std::filesystem::exists(dir) &&
+                 std::filesystem::exists(std::string(to) + "/index/data.mdb");
+    assert(in_child([&] {
+      store(*PackCas::open(dir), "fresh");
+      return true;
+    }));
+  }
+  return res;
+}
 
 // interposes the sleep between two of PackCas's tries for the writer lock,
 // so that a counted open reaches the end of that wait at once
@@ -332,6 +562,8 @@ int main(int argc, char **argv) {
   // under a regular file no cache can be made
   assert(open_fails(dir + "/fail/lock/cache"));
   assert(stray_pack_removed(dir + "/stray"));
+  stale_aside_removed(dir + "/stale");
+  assert(reset_in_place(dir + "/parent"));
 #ifdef __linux__
   assert(overlapped_open(dir + "/open", false));
   assert(overlapped_open(dir + "/compacted", true));
@@ -350,6 +582,16 @@ int main(int argc, char **argv) {
   // one call fails, and the directory takes the pack's name at the second,
   // which gets the lock: the create fails after the wait got the lock
   assert(wait_keeps_reset(dir + "/got", 1));
+  // the look under the lock; the lock and the rename; the look at the end
+  assert(second_finder(dir + "/second"));
+  assert(moved_whole(dir + "/moved"));
+  assert(move_locked);
+  assert(moved_under_open(dir + "/under"));
+  assert(reset_wait_ends(dir + "/stopped"));
+  assert(reset_unlocked(dir + "/unlocked"));
+  assert(renamed_before_open(dir + "/early"));
+  assert(wait_ends_at_rename(dir + "/renamed"));
+  assert(denied_dir_fails(dir + "/denied"));
 #endif
   printf("reset ok\n");
   return 0;

@@ -17,6 +17,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -459,14 +460,17 @@ struct PackCas::Impl {
     (void)lock_writer([] { return false; });
   }
 
-  // false, without the lock, once done() says there is no more need of it
-  template <typename Done> auto lock_writer(Done done) const -> bool {
+  // false, without the lock, once done() says there is no more need of it.
+  // The lock is the writer's, or the one on another descriptor of the handle.
+  template <typename Done>
+  auto lock_writer(Done done, const int Impl::*fd = &Impl::lock_fd) const
+      -> bool {
     for (std::chrono::milliseconds waited{0};; waited += kLockPoll) {
       lock_denied = false;
       if (done()) {
         return false;
       }
-      if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
+      if (flock(this->*fd, LOCK_EX | LOCK_NB) == 0) {
         return true;
       }
       lock_denied = true;
@@ -643,18 +647,52 @@ auto PackCas::open(const std::string &dir) -> std::unique_ptr<PackCas> {
         // stays, and the error says where it is
         throw std::runtime_error("cache " + dir + ": " + failure.what());
       }
+      // Openers that found this directory's index damaged take turns on a
+      // lock of the directory, which no writer takes. The first takes the
+      // name from it with one rename and removes it under a name that no
+      // open() uses, after what a reset that was killed left there; the
+      // others find that the path names it no more, and open what is there.
+      // The lock goes with the attempt's descriptor; a wait for it ends as a
+      // wait for the writer lock ends, and its error is thrown. Where the
+      // directory cannot be locked or renamed, as under a parent that is not
+      // writable, the cache is emptied in place.
+      const auto gone = [&] { return !names_dir(dir, impl->dir_fd); };
+      bool locked = false;
+      try {
+        if (!impl->lock_writer(gone, &Impl::dir_fd) || gone()) {
+          continue;
+        }
+        locked = true;
+      } catch (const std::system_error &) {
+      }
       reset = true;
+      const std::string aside = dir + ".reset";
       std::error_code err;
-      std::filesystem::remove_all(dir, err);
+      std::filesystem::remove_all(aside, err);
+      const bool moved = locked && rename(dir.c_str(), aside.c_str()) == 0;
+      std::filesystem::remove_all(moved ? aside : dir, err);
       continue;
     }
-    return std::unique_ptr<PackCas>(new PackCas(std::move(impl)));
+    // The index and the lock were opened by path after the directory. A
+    // reset in between took the name from the directory: its packs are not
+    // the ones of the index at the path.
+    if (names_dir(dir, impl->dir_fd)) {
+      return std::unique_ptr<PackCas>(new PackCas(std::move(impl)));
+    }
   }
 }
 
 void PackCas::open_once(const std::string &dir, Impl *impl) {
   impl->dir = dir;
-  std::filesystem::create_directories(dir);
+  // Before the index, whose damage is answered through this descriptor. A
+  // reset that takes the name between the two calls asks for both again.
+  do {
+    std::filesystem::create_directories(dir);
+    impl->dir_fd = open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  } while (impl->dir_fd < 0 && errno == ENOENT);
+  if (impl->dir_fd < 0) {
+    sys_err("open " + dir);
+  }
   const std::string idx_dir = dir + "/index";
   if (mkdir(idx_dir.c_str(), kDirMode) < 0 && errno != EEXIST) {
     sys_err("mkdir " + idx_dir);
@@ -692,10 +730,6 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
   }
   mdb_check(mdb_txn_commit(txn), "txn_commit");
 
-  impl->dir_fd = open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (impl->dir_fd < 0) {
-    sys_err("open " + dir);
-  }
   const std::string lock = dir + "/lock";
   impl->lock_fd = open_file(lock, O_RDWR | O_CREAT | O_CLOEXEC);
   if (impl->lock_fd < 0) {
