@@ -16,7 +16,9 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cinttypes>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -307,6 +309,35 @@ auto names_dir(const std::string &path, int dir_fd) -> bool {
     close(now);
   }
   return !believed;
+}
+
+// PROBE, not for merging. One line on standard error, by one write(2), for
+// an attempt of open() that failed: what open() does next, the directory the
+// attempt holds and the one dir names now (device:inode/errno; -1: none).
+void probe_line(const std::string &dir, int dir_fd, int attempt,
+                const char *next, const char *what) {
+  struct stat held {};
+  struct stat named {};
+  int held_errno = -1;
+  if (dir_fd >= 0) {
+    held_errno = fstat(dir_fd, &held) == 0 ? 0 : errno;
+  }
+  const int named_errno = stat(dir.c_str(), &named) == 0 ? 0 : errno;
+  std::array<char, 2048> line{};
+  const int len = snprintf(
+      line.data(), line.size(),
+      "tarmac-probe: pid=%" PRId64 " attempt=%d next=%s fd=%d held=%" PRIu64
+      ":%" PRIu64 "/%d named=%" PRIu64 ":%" PRIu64 "/%d dir=%s what=%s\n",
+      static_cast<int64_t>(getpid()), attempt, next, dir_fd >= 0 ? 1 : 0,
+      static_cast<uint64_t>(held.st_dev), static_cast<uint64_t>(held.st_ino),
+      held_errno, static_cast<uint64_t>(named.st_dev),
+      static_cast<uint64_t>(named.st_ino), named_errno, dir.c_str(), what);
+  // a text too long for the array is cut, and still ends its line
+  const size_t full = len < 0 ? 1 : static_cast<size_t>(len);
+  const size_t size = full < line.size() ? full : line.size() - 1;
+  line[size - 1] = '\n';
+  const ssize_t wrote = write(STDERR_FILENO, line.data(), size);
+  static_cast<void>(wrote);
 }
 
 } // namespace
@@ -603,17 +634,23 @@ PackCas::PackCas(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 PackCas::~PackCas() = default;
 
 auto PackCas::open(const std::string &dir) -> std::unique_ptr<PackCas> {
+  int attempt = 0;
   for (bool reset = false;;) {
+    attempt++;
     auto impl = std::make_unique<Impl>();
     try {
       open_once(dir, impl.get());
-    } catch (const std::exception &) {
+    } catch (const std::exception &failure) {
       // Another process's reset removed the directory this attempt had
       // opened, so its pack was not found there. The path may name that
       // process's new cache by now, and the failure says nothing about it:
       // open again and remove nothing. While the descriptor is open, no new
       // directory gets the old one's inode number.
-      if (impl->dir_fd >= 0 && !names_dir(dir, impl->dir_fd)) {
+      const bool replaced = impl->dir_fd >= 0 && !names_dir(dir, impl->dir_fd);
+      const char *next = reset ? "rethrow" : "reset";
+      probe_line(dir, impl->dir_fd, attempt, replaced ? "again" : next,
+                 failure.what());
+      if (replaced) {
         continue;
       }
       if (reset) {

@@ -53,6 +53,7 @@ stdenv.mkDerivation {
 
   mesonFlags = [ "-Dplugin=${if plugin then "enabled" else "disabled"}" ];
   inherit doCheck;
+  mesonCheckFlags = [ "--verbose" ];
 
   postInstall = lib.optionalString (!plugin) "mkdir -p $out";
 
