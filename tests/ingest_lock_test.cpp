@@ -1,8 +1,10 @@
 // The pack writer (the flock on <cache>/lock and LMDB's write txn) and an
 // ingest: after an ingest or a commit fails, the writer is free and the
-// batch is over. Another thread writes; what the batch wrote is gone
-// from the index and from the pack, or committed after a failed index
-// flush alone; and what an earlier handle committed still reads back.
+// batch is over. Another thread writes, or, after a failed commit or
+// flush of the index, no batch is open and the handle takes no more
+// writes; what the batch wrote is gone from the index and from the pack,
+// or committed after a failed index flush alone; and what an earlier
+// handle committed still reads back.
 // A batch that the caller had open before an ingest stays the caller's.
 #include "pack_cas.hpp"
 #include "test_tmp.hpp"
@@ -251,7 +253,10 @@ void failed_commit_frees_writer(const std::string &dir) {
     check(writer_free(dir), "the writer lock kept after a failed " +
                                 failure.what);
     const uint64_t size_after = cas->pack_size();
-    other_thread_writes(*cas, "a failed " + failure.what);
+    if (failure.nth == &fail_fdatasync) {
+      other_thread_writes(*cas, "a failed " + failure.what);
+    }
+    check(!cas->in_batch(), "a batch left open by a failed " + failure.what);
     const bool there = failure.committed ? reads_back(*cas, blob)
                                          : cas->has(blake3_hash(blob));
     check(there == failure.committed,
@@ -259,6 +264,11 @@ void failed_commit_frees_writer(const std::string &dir) {
               (there ? " is still in the cache" : " does not read back"));
     check(failure.committed || size_after == size,
           "the pack kept the bytes written before a failed " + failure.what);
+    if (failure.nth == &fail_msync) {
+      // a handle whose index flush failed takes no more writes
+      cas.reset();
+      cas = PackCas::open(dir);
+    }
   }
   // the cut of the pack fails too: the error is still the pack flush's
   (void)cas->put("before a failed fdatasync and a failed ftruncate");

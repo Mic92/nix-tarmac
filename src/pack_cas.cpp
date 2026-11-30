@@ -161,12 +161,14 @@ public:
   auto operator=(const WriteTxn &) -> WriteTxn & = delete;
   auto operator=(WriteTxn &&) -> WriteTxn & = delete;
   [[nodiscard]] auto get() const -> MDB_txn * { return txn_; }
-  void commit() {
+  // LMDB's result: a caller checks it with Impl::check_flush
+  [[nodiscard]] auto commit() -> int {
     if (owned_) {
       MDB_txn *txn = txn_;
       txn_ = nullptr;
-      mdb_check(mdb_txn_commit(txn), "txn_commit");
+      return mdb_txn_commit(txn);
     }
+    return MDB_SUCCESS;
   }
 
 private:
@@ -351,6 +353,8 @@ struct PackCas::Impl {
   // the batch was open when an ingest began: it is that caller's, and a
   // failed pack flush leaves it open
   bool callers_batch = false;
+  // a flush of the index failed: this handle takes no further write
+  std::atomic<bool> flush_failed{false};
 
   std::string compress_buf;
 
@@ -527,13 +531,45 @@ struct PackCas::Impl {
     wtxn = nullptr; // freed by LMDB, committed or not
     if (res != MDB_SUCCESS) {
       abort_batch();
-      mdb_check(res, "txn_commit");
+      check_flush(res, "txn_commit");
     }
     committed_end = end;
     mapping->size = end;
     const int synced = mdb_env_sync(env, 1);
     unlock_writer();
-    mdb_check(synced, "env_sync");
+    check_flush(synced, "env_sync");
+  }
+
+  // The result of a commit or of mdb_env_sync. A positive one is taken as
+  // a failed flush of the index: the cache is marked, this handle takes no
+  // further write, and the next open resets the cache. A commit flushes
+  // too (lmdb.h, on MDB_NOMETASYNC). LMDB's own codes are negative and
+  // change nothing here. No list of errno values is kept: ENOMEM and EINTR
+  // are answered as EIO is. Where a call of the mark fails too the handle
+  // still refuses, and the error says both failures.
+  void check_flush(int res, const char *what) {
+    if (res > 0) {
+      flush_failed = true;
+      if (const int err = poison(); err != 0) {
+        std::string both = std::string(what) + ": " + mdb_strerror(res);
+        both += "; the mark for a reset was not created and flushed: ";
+        both += strerror(err);
+        throw std::runtime_error(both);
+      }
+    }
+    mdb_check(res, what);
+  }
+
+  // A batch that this thread began while another thread's commit was
+  // failing is dropped here, so that the refusal leaves the writer free.
+  void check_writable() {
+    if (flush_failed) {
+      if (batch_txn() != nullptr) {
+        abort_batch();
+      }
+      throw std::runtime_error("a flush of the cache's index failed: this "
+                               "handle takes no more writes");
+    }
   }
 
   void abort_batch() {
@@ -766,7 +802,7 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
     mdb_txn_abort(txn);
     throw;
   }
-  mdb_check(mdb_txn_commit(txn), "txn_commit");
+  impl->check_flush(mdb_txn_commit(txn), "txn_commit");
 
   const std::string lock = dir + "/lock";
   impl->lock_fd = open_file(lock, O_RDWR | O_CREAT | O_CLOEXEC);
@@ -793,6 +829,7 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
 auto PackCas::put(std::string_view data) -> std::string {
   std::string hash = blake3_hash(data);
   auto &impl = *impl_;
+  impl.check_writable();
   if (impl.wtxn == nullptr) {
     impl.begin_batch();
   } else if (impl.batch_txn() == nullptr) {
@@ -880,6 +917,7 @@ auto PackCas::has(std::string_view hash) -> bool {
 }
 
 void PackCas::sync() {
+  impl_->check_writable();
   if (impl_->wtxn != nullptr) {
     impl_->commit_batch();
   }
@@ -959,7 +997,7 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
                 "mdb_put");
     }
     impl.write_gen(txn.get(), gen + 1);
-    txn.commit();
+    impl.check_flush(txn.commit(), "txn_commit");
     // the index names the new pack now: a failed flush must not remove it
     close(new_fd);
     new_fd = -1;
@@ -981,11 +1019,12 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
 
 void PackCas::meta_put(std::string_view key, std::string_view val) {
   auto &impl = *impl_;
+  impl.check_writable();
   WriteTxn txn(impl.env, impl.batch_txn());
   MDB_val mkey = to_val(key);
   MDB_val mval = to_val(val);
   mdb_check(mdb_put(txn.get(), impl.meta, &mkey, &mval, 0), "mdb_put meta");
-  txn.commit();
+  impl.check_flush(txn.commit(), "txn_commit");
 }
 
 auto PackCas::meta_get(std::string_view key, std::string &out) -> bool {
@@ -1004,13 +1043,14 @@ auto PackCas::meta_get(std::string_view key, std::string &out) -> bool {
 
 void PackCas::meta_del(std::string_view key) {
   auto &impl = *impl_;
+  impl.check_writable();
   WriteTxn txn(impl.env, impl.batch_txn());
   MDB_val mkey = to_val(key);
   const int res = mdb_del(txn.get(), impl.meta, &mkey, nullptr);
   if (res != MDB_NOTFOUND) {
     mdb_check(res, "mdb_del meta");
   }
-  txn.commit();
+  impl.check_flush(txn.commit(), "txn_commit");
 }
 
 void PackCas::meta_scan(

@@ -59,11 +59,15 @@ Identical content is stored once, no matter which feature wrote it.
 Entries unused for 30 days are garbage collected automatically. If
 the cache is detected as corrupt it is wiped and everything
 regenerates on the next run. Corrupt means an error that speaks of the
-cache's content: damage, or a format this build does not read. An open
-that fails for another reason (no file descriptors, no permission, a
-damage that LMDB reports as something else) leaves the cache alone and
-names its directory in the error, and removing that directory is a
-cure if the error stays.
+cache's content: damage, or a format this build does not read. The
+cache is also wiped after a commit or a flush of its index failed with
+a system error, in an open or in a write: the process that met the
+failure marks the cache and writes no more to it, and the next open
+wipes it. If the mark cannot be created the error says so and the
+cache stays. An open that fails for any other reason (no file
+descriptors, no permission, a damage that LMDB reports as something
+else) leaves the cache alone and names its directory in the error,
+and removing that directory is a cure if the error stays.
 
 ## Eval store
 
