@@ -278,10 +278,20 @@ auto open_file(const std::string &path, int flags) -> int {
   return ::open(path.c_str(), flags, kFileMode);
 }
 
+auto open_at(int dir_fd, const std::string &name, int flags) -> int {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat(2) is variadic
+  return ::openat(dir_fd, name.c_str(), flags, kFileMode);
+}
+
 } // namespace
 
 struct PackCas::Impl {
   std::string dir;
+  // The directory open() opened; the packs are named
+  // through it. After a reset dir names another cache, whose writers this
+  // handle's flock does not exclude, while a removed directory has no names
+  // left to open or unlink.
+  int dir_fd = -1;
   MDB_env *env = nullptr;
   MDB_dbi blobs{};
   MDB_dbi meta{};
@@ -321,13 +331,20 @@ struct PackCas::Impl {
     if (lock_fd >= 0) {
       close(lock_fd);
     }
+    if (dir_fd >= 0) {
+      close(dir_fd);
+    }
     if (env != nullptr) {
       mdb_env_close(env);
     }
   }
 
+  [[nodiscard]] static auto pack_name(uint64_t gen) -> std::string {
+    return std::string(kPackPrefix) + std::to_string(gen);
+  }
+
   [[nodiscard]] auto pack_path(uint64_t gen) const -> std::string {
-    return dir + "/" + std::string(kPackPrefix) + std::to_string(gen);
+    return dir + "/" + pack_name(gen);
   }
 
   [[nodiscard]] auto read_gen(MDB_txn *txn) const -> uint64_t {
@@ -357,7 +374,7 @@ struct PackCas::Impl {
     auto mapping = std::make_shared<Mapping>();
     mapping->gen = gen;
     const int flags = O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0);
-    mapping->pack_fd = open_file(pack_path(gen), flags);
+    mapping->pack_fd = open_at(dir_fd, pack_name(gen), flags);
     if (mapping->pack_fd < 0) {
       if (!create && errno == ENOENT) {
         return nullptr;
@@ -593,6 +610,10 @@ auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
   }
   mdb_check(mdb_txn_commit(txn), "txn_commit");
 
+  impl->dir_fd = open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (impl->dir_fd < 0) {
+    sys_err("open " + dir);
+  }
   const std::string lock = dir + "/lock";
   impl->lock_fd = open_file(lock, O_RDWR | O_CREAT | O_CLOEXEC);
   if (impl->lock_fd < 0) {
@@ -712,17 +733,18 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
   sync();
   impl.lock_writer();
   int new_fd = -1;
-  std::string new_path;
+  std::string new_name;
   try {
     WriteTxn txn(impl.env, nullptr);
     const uint64_t gen = impl.read_gen(txn.get());
     auto mapping = impl.mapping_for(gen, true);
     mapping->size = mapping->file_size();
 
-    new_path = impl.pack_path(gen + 1);
-    new_fd = open_file(new_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC);
+    new_name = Impl::pack_name(gen + 1);
+    new_fd =
+        open_at(impl.dir_fd, new_name, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC);
     if (new_fd < 0) {
-      sys_err("open " + new_path);
+      sys_err("open " + impl.pack_path(gen + 1));
     }
 
     MDB_cursor *cursor = nullptr;
@@ -771,14 +793,14 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
 
     close(new_fd);
     new_fd = -1;
-    unlink(impl.pack_path(gen).c_str());
+    unlinkat(impl.dir_fd, Impl::pack_name(gen).c_str(), 0);
     impl.mapping_for(gen + 1, true);
     impl.committed_end = impl.end = new_off;
     impl.unlock_writer();
   } catch (...) {
     if (new_fd >= 0) {
       close(new_fd);
-      unlink(new_path.c_str());
+      unlinkat(impl.dir_fd, new_name.c_str(), 0);
     }
     impl.unlock_writer();
     throw;
