@@ -5,8 +5,6 @@
 #include "pack_cas.hpp"
 #include "tree.hpp"
 
-#include <archive.h>
-
 #include <nix/fetchers/attrs.hh>
 #include <nix/fetchers/cache.hh>
 #include <nix/fetchers/fetch-settings.hh>
@@ -30,11 +28,15 @@
 #include <nix/util/users.hh>
 #include <nix/util/util.hh>
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -50,8 +52,6 @@
 
 namespace {
 
-constexpr size_t kDownloadChunk = 1 << 16;
-
 template <typename Func> auto healing(Func func) {
   try {
     return func();
@@ -61,44 +61,6 @@ template <typename Func> auto healing(Func func) {
                      err.what());
   }
 }
-
-// libarchive read callback over a Nix Source
-class SourceReader {
-public:
-  explicit SourceReader(nix::Source &source) : source_(&source) {}
-
-  static auto read_cb(struct archive * /*unused*/, void *data, const void **out)
-      -> la_ssize_t {
-    auto *self = static_cast<SourceReader *>(data);
-    *out = self->buf_.data();
-    try {
-      return static_cast<la_ssize_t>(
-          self->source_->read(self->buf_.data(), self->buf_.size()));
-    } catch (nix::EndOfFile &) {
-      return 0;
-    } catch (...) {
-      self->error_ = std::current_exception();
-      return -1;
-    }
-  }
-
-  // libarchive reports a failed read as its own error about the archive
-  // ("Truncated tar archive detected while reading data"), so a failed
-  // download would surface as a damaged tarball. Like nix::TarArchive's
-  // readException (Nix 2.36 and later), rethrow the source's own error
-  // instead. Call it only once no thread can still be reading
-  // (ingest_archive has joined its reader).
-  void rethrowReadError() const {
-    if (error_) {
-      std::rethrow_exception(error_);
-    }
-  }
-
-private:
-  nix::Source *source_;
-  std::vector<char> buf_ = std::vector<char>(kDownloadChunk);
-  std::exception_ptr error_;
-};
 
 auto has_tarball_extension(const nix::ParsedURL &url) -> bool {
   if (url.path.empty()) {
@@ -110,41 +72,6 @@ auto has_tarball_extension(const nix::ParsedURL &url) -> bool {
   return std::ranges::any_of(kSuffixes, [&](std::string_view suffix) -> bool {
     return name.ends_with(suffix);
   });
-}
-
-auto is_zip(const std::string &url) -> bool {
-  const auto parsed = nix::parseURL(url);
-  return !parsed.path.empty() &&
-         nix::toLower(parsed.path.back()).ends_with(".zip");
-}
-
-auto open_archive(nix::Source &source, const std::string &url)
-    -> std::pair<struct archive *, std::unique_ptr<SourceReader>> {
-  auto reader = std::make_unique<SourceReader>(source);
-  struct archive *arc = archive_read_new();
-  archive_read_support_filter_all(arc);
-  archive_read_support_format_all(arc);
-  if (archive_read_open(arc, reader.get(), nullptr, SourceReader::read_cb,
-                        nullptr) != ARCHIVE_OK) {
-    const char *msg = archive_error_string(arc);
-    const std::string err = msg != nullptr ? msg : "unknown archive error";
-    archive_read_free(arc);
-    reader->rethrowReadError();
-    throw nix::Error("failed to read tarball '%s': %s", url, err);
-  }
-  return {arc, std::move(reader)};
-}
-
-// Like the builtin, a zip is written to a file first: libarchive only reads
-// its central directory, and so its modes and symlinks, when it can seek.
-auto ingest_zip(TreeStore &store, nix::Source &source) -> IngestResult {
-  auto [fd, path] = nix::createTempFile("nix-zipfile");
-  const nix::AutoDelete cleanup{path};
-  {
-    nix::FdSink sink(fd.get());
-    source.drainInto(sink);
-  }
-  return ingest_tarball_file(store, std::filesystem::path(path).string());
 }
 
 struct FastTarballInputScheme : nix::fetchers::InputScheme {
@@ -342,23 +269,30 @@ private:
           });
     });
 
-    const std::scoped_lock lock(ctx.mutex);
-    IngestResult ingest;
-    if (is_zip(url)) {
-      ingest = ingest_zip(ctx.store, *source);
-    } else {
-      auto [arc, reader] = open_archive(*source, url);
-      try {
-        ingest = ingest_archive(ctx.store, arc);
-      } catch (...) {
-        reader->rethrowReadError();
-        throw;
-      }
-    }
+    // The whole download is written to a file before the ingest, so the
+    // network never holds the pack writer, nor ctx.mutex. A zip needs the
+    // file too: libarchive reads its central directory, and so its modes
+    // and symlinks, only when it can seek.
+    const std::string name = "tarball '" + url + "'";
+    IngestResult ingest = ingest_spooled(
+        ctx.store, ctx.dir, name, ctx.mutex, [&](int fd) -> void {
+          nix::LambdaSink sink([&](std::string_view data) -> void {
+            while (!data.empty()) {
+              const ssize_t n = write(fd, data.data(), data.size());
+              if (n < 0 && errno != EINTR) {
+                throw nix::Error("writing %s to a file in %s: %s", name,
+                                 ctx.dir, std::strerror(errno));
+              }
+              data.remove_prefix(n < 0 ? 0 : static_cast<size_t>(n));
+            }
+          });
+          source->drainInto(sink);
+        });
     // like the builtin: a single top-level directory is stripped
     if (auto top = ctx.store.readTree(ingest.root);
         top.size() == 1 && top[0].type == 'd') {
       ingest.root = top[0].id;
+      const std::scoped_lock lock(ctx.mutex);
       ctx.store.registerRoot(ingest.root);
     }
 
