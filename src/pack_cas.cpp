@@ -439,17 +439,23 @@ struct PackCas::Impl {
     }
   }
 
+  // ends the batch even when it throws
   void commit_batch() {
     auto mapping = current();
-    if (data_sync(mapping->pack_fd) < 0) {
-      sys_err("fdatasync pack");
+    try {
+      if (data_sync(mapping->pack_fd) < 0) {
+        sys_err("fdatasync pack");
+      }
+      // LMDB frees the txn even when the commit fails
+      mdb_check(mdb_txn_commit(std::exchange(wtxn, nullptr)), "txn_commit");
+    } catch (...) {
+      abort_batch();
+      throw;
     }
-    mdb_check(mdb_txn_commit(wtxn), "txn_commit");
-    wtxn = nullptr;
-    mdb_check(mdb_env_sync(env, 1), "env_sync");
     committed_end = end;
     mapping->size = end;
     unlock_writer();
+    mdb_check(mdb_env_sync(env, 1), "env_sync");
   }
 
   void abort_batch() {
@@ -690,6 +696,21 @@ auto PackCas::size(std::string_view hash, uint64_t &out) -> bool {
 auto PackCas::has(std::string_view hash) -> bool {
   IndexEntry entry{};
   return impl_->lookup(hash, entry, nullptr);
+}
+
+void PackCas::batch(const std::function<void()> &fill) {
+  auto &impl = *impl_;
+  try {
+    fill();
+    if (impl.batch_txn() != nullptr) {
+      impl.commit_batch();
+    }
+  } catch (...) {
+    if (impl.batch_txn() != nullptr) {
+      impl.abort_batch();
+    }
+    throw;
+  }
 }
 
 void PackCas::sync() {

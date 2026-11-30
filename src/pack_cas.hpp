@@ -36,6 +36,9 @@ public:
                               std::string_view &out) -> bool;
   [[nodiscard]] auto size(std::string_view hash, uint64_t &out) -> bool;
   [[nodiscard]] auto has(std::string_view hash) -> bool;
+  // The first put() opens a batch, which holds the writer lock. batch()
+  // commits what fill wrote, or drops it if fill or the commit throws.
+  void batch(const std::function<void()> &fill);
   void sync();
 
   auto pack_size() -> uint64_t;
