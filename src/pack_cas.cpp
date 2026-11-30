@@ -340,6 +340,46 @@ void probe_line(const std::string &dir, int dir_fd, int attempt,
   static_cast<void>(wrote);
 }
 
+// PROBE, not for merging. One line on standard error, by one write(2), for
+// a creating open of a pack that failed with ENOENT: whether the name is
+// there, and what the same call, an exclusive create, an open without
+// O_CREAT and a create by path return at once (errno; 0: a descriptor, closed
+// again; -1: not asked). These calls may create the pack.
+void probe_create(int dir_fd, const std::string &name, const std::string &path,
+                  int flags, bool got_lock) {
+  const int saved = errno;
+  const auto result = [](int fd) {
+    const int err = fd < 0 ? errno : 0;
+    if (fd >= 0) {
+      close(fd);
+    }
+    return err;
+  };
+  struct stat st {};
+  const int there = fstatat(dir_fd, name.c_str(), &st, 0) == 0 ? 0 : errno;
+  const int again = result(open_at(dir_fd, name, flags));
+  int excl = -1;
+  int nocreat = -1;
+  int by_path = -1;
+  if (again != 0) {
+    excl = result(open_at(dir_fd, name, flags | O_EXCL));
+    nocreat = result(open_at(dir_fd, name, O_RDWR | O_CLOEXEC));
+    by_path = result(open_file(path, flags));
+  }
+  std::array<char, 256> line{};
+  const int len = snprintf(
+      line.data(), line.size(),
+      "tarmac-probe2: pid=%" PRId64 " name=%.25s gotlock=%d stat=%d ino=%"
+      PRIu64 " size=%" PRId64 " again=%d excl=%d nocreat=%d bypath=%d\n",
+      static_cast<int64_t>(getpid()), name.c_str(), got_lock ? 1 : 0, there,
+      static_cast<uint64_t>(st.st_ino), static_cast<int64_t>(st.st_size),
+      again, excl, nocreat, by_path);
+  const size_t size = len > 0 ? static_cast<size_t>(len) : 0;
+  const ssize_t wrote = write(STDERR_FILENO, line.data(), size);
+  static_cast<void>(wrote);
+  errno = saved;
+}
+
 } // namespace
 
 struct PackCas::Impl {
@@ -353,6 +393,7 @@ struct PackCas::Impl {
   MDB_dbi blobs{};
   MDB_dbi meta{};
   int lock_fd = -1;
+  bool got_lock = false; // PROBE: open() got the writer lock at its try
 
   std::mutex map_mu;
   std::shared_ptr<Mapping> cur;
@@ -435,6 +476,9 @@ struct PackCas::Impl {
     if (mapping->pack_fd < 0) {
       if (!create && errno == ENOENT) {
         return nullptr;
+      }
+      if (create && errno == ENOENT) {
+        probe_create(dir_fd, pack_name(gen), pack_path(gen), flags, got_lock);
       }
       sys_err("open " + pack_path(gen));
     }
@@ -706,6 +750,7 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
   }
 
   if (flock(impl->lock_fd, LOCK_EX | LOCK_NB) == 0) {
+    impl->got_lock = true;
     impl->cleanup_orphans(gen);
     impl->unlock_writer();
   }
