@@ -256,7 +256,10 @@ struct TarmacStoreConfig : std::enable_shared_from_this<TarmacStoreConfig>,
 // reset has replaced the cache when the process exits, the new cache may
 // not hold that path. Whether the path was printed, or copied to another
 // store, cannot be seen from here: an exit handler looks at the caches a
-// path was taken from and says so, and leaves the exit status alone.
+// path was taken from, says so at the first one replaced, and ends the
+// process with status 1. An exit handler can set a status only by _Exit,
+// which runs nothing that exit() had still to run: the output streams of
+// the C library are flushed first.
 void warnAtExitIfReplaced(const std::shared_ptr<Ctx> &ctx) {
   static std::mutex mutex;
   static std::vector<std::shared_ptr<Ctx>> caches;
@@ -272,6 +275,8 @@ void warnAtExitIfReplaced(const std::shared_ptr<Ctx> &ctx) {
               std::string("warning: ") + err.what() +
               "; the new cache may not hold a path taken from it\n";
           std::fputs(line.c_str(), stderr);
+          std::fflush(nullptr);
+          std::_Exit(1);
         }
       }
     });

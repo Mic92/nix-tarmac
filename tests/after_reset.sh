@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # usage: after_reset.sh PLUGIN_DIR WORK_DIR
 # A nix has a cache open while another process resets it. The nix goes on as
-# before, in the removed cache, and exits 0; if its tarmac:// store handed
-# out a path of that cache, it says at exit, once, that the cache was reset.
+# before, in the removed cache, and prints what it would print. If its
+# tarmac:// store handed out a path of that cache, it says at exit, once,
+# that the cache was reset, and exits 1; if not, it exits 0.
 # Each row is one nix on a cache of its own: it evaluates `taken`, runs
 # through builtins.exec a second nix that resets the cache, and evaluates
 # the rest.
@@ -37,14 +38,15 @@ rec {
 EOF
 
 failed=0
-# judge NAME PRINTS SAID COMMAND...: the command must exit 0, print what
-# matches PRINTS and say SAID times that its cache was reset
+# judge NAME PRINTS SAID COMMAND...: the command must print what matches
+# PRINTS and say SAID times that its cache was reset; it must exit 1 if it
+# says so and 0 if it does not
 judge() {
   local name=$1 prints=$2 said=$3 status=0 out count
   shift 3
   out=$("$@" 2>"$work/$name.err") || status=$?
   count=$(grep -c "was reset after this process opened it" "$work/$name.err") || true
-  if [[ $status == 0 && $out == $prints && $count == "$said" ]]; then
+  if [[ $status == $((said ? 1 : 0)) && $out == $prints && $count == "$said" ]]; then
     echo "OK $name"
     return
   fi
