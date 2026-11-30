@@ -636,6 +636,22 @@ struct PackCas::Impl {
     }
     closedir(entries);
   }
+
+  // The file's name is the mark and nothing reads its bytes. It is created
+  // through the descriptor, so a handle of a cache that a reset removed
+  // cannot mark the new one, and the file and then the directory are
+  // flushed, as fsync(2) asks for a new name. Returns 0, or the errno of
+  // one of the three calls that failed.
+  [[nodiscard]] auto poison() const noexcept -> int {
+    const int fd = open_at(dir_fd, "poison", O_WRONLY | O_CREAT | O_CLOEXEC);
+    if (fd < 0) {
+      return errno;
+    }
+    const int file = fsync(fd) < 0 ? errno : 0;
+    close(fd);
+    const int name = fsync(dir_fd) < 0 ? errno : 0;
+    return file != 0 ? file : name;
+  }
 };
 
 PackCas::PackCas(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -711,6 +727,9 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
   } while (impl->dir_fd < 0 && errno == ENOENT);
   if (impl->dir_fd < 0) {
     sys_err("open " + dir);
+  }
+  if (faccessat(impl->dir_fd, "poison", F_OK, 0) == 0) {
+    throw CorruptError("the cache is marked for a reset");
   }
   const std::string idx_dir = dir + "/index";
   if (mkdir(idx_dir.c_str(), kDirMode) < 0 && errno != EEXIST) {
@@ -875,6 +894,8 @@ void PackCas::abort() noexcept {
 auto PackCas::in_batch() const -> bool { return impl_->batch_txn() != nullptr; }
 
 void PackCas::keep_batch() { impl_->callers_batch = true; }
+
+auto PackCas::poison() noexcept -> int { return impl_->poison(); }
 
 auto PackCas::pack_size() -> uint64_t { return impl_->current()->file_size(); }
 
