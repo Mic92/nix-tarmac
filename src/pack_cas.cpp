@@ -1001,7 +1001,7 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
     // the index names the new pack now: a failed flush must not remove it
     close(new_fd);
     new_fd = -1;
-    mdb_check(mdb_env_sync(impl.env, 1), "env_sync");
+    impl.check_flush(mdb_env_sync(impl.env, 1), "env_sync");
 
     unlinkat(impl.dir_fd, Impl::pack_name(gen).c_str(), 0);
     impl.mapping_for(gen + 1, true);

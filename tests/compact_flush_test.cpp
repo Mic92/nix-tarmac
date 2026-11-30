@@ -46,10 +46,18 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
     flush_failed = std::string(err.what()).starts_with("env_sync");
   }
   assert(flush_failed);
-  (void) cas->put(other);
-  cas->sync();
   std::string out;
   assert(cas->get(hash, out) && out == first);
+  // the flush failed: the handle takes no write, the next open resets
+  bool refused = false;
+  try {
+    (void) cas->put(other);
+  } catch (const std::runtime_error &) {
+    refused = true;
+  }
+  assert(refused);
+  cas.reset();
+  assert(!PackCas::open(dir)->has(hash));
   printf("compaction flush failure ok\n");
 #endif
   return 0;
