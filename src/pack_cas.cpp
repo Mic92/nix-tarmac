@@ -786,11 +786,21 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
 }
 
 void PackCas::meta_put(std::string_view key, std::string_view val) {
+  meta_put({{std::string(key), std::string(val)}});
+}
+
+void PackCas::meta_put(
+    const std::vector<std::pair<std::string, std::string>> &records) {
+  if (records.empty()) {
+    return;
+  }
   auto &impl = *impl_;
   WriteTxn txn(impl.env, impl.batch_txn());
-  MDB_val mkey = to_val(key);
-  MDB_val mval = to_val(val);
-  mdb_check(mdb_put(txn.get(), impl.meta, &mkey, &mval, 0), "mdb_put meta");
+  for (const auto &[key, val] : records) {
+    MDB_val mkey = to_val(key);
+    MDB_val mval = to_val(val);
+    mdb_check(mdb_put(txn.get(), impl.meta, &mkey, &mval, 0), "mdb_put meta");
+  }
   txn.commit();
 }
 
@@ -809,12 +819,21 @@ auto PackCas::meta_get(std::string_view key, std::string &out) -> bool {
 }
 
 void PackCas::meta_del(std::string_view key) {
+  meta_del(std::vector<std::string>{std::string(key)});
+}
+
+void PackCas::meta_del(const std::vector<std::string> &keys) {
+  if (keys.empty()) {
+    return;
+  }
   auto &impl = *impl_;
   WriteTxn txn(impl.env, impl.batch_txn());
-  MDB_val mkey = to_val(key);
-  const int res = mdb_del(txn.get(), impl.meta, &mkey, nullptr);
-  if (res != MDB_NOTFOUND) {
-    mdb_check(res, "mdb_del meta");
+  for (const auto &key : keys) {
+    MDB_val mkey = to_val(key);
+    const int res = mdb_del(txn.get(), impl.meta, &mkey, nullptr);
+    if (res != MDB_NOTFOUND) {
+      mdb_check(res, "mdb_del meta");
+    }
   }
   txn.commit();
 }
