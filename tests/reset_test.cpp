@@ -9,6 +9,10 @@
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#endif
 
 #include <cassert>
 #include <cstdio>
@@ -19,11 +23,16 @@
 
 namespace {
 
+// Seconds after which a process of this test is ended by SIGALRM: an open
+// that never ends then fails the test instead of hanging the check.
+constexpr unsigned kBound = 60;
+
 // whether body returned true in a fresh process
 template <typename Body> bool in_child(Body body) {
   const pid_t pid = fork();
   assert(pid >= 0);
   if (pid == 0) {
+    alarm(kBound);
     _exit(body() ? 0 : 1);
   }
   int st;
@@ -121,11 +130,111 @@ bool compaction(const std::string &dir, bool inside, bool fails, int gen) {
   return fresh_reads(dir, "fresh");
 }
 
+// An open that fails for a reason of its own removes the cache once and
+// then gives up.
+bool open_fails(const std::string &dir) {
+  try {
+    (void) PackCas::open(dir);
+  } catch (const std::exception &) {
+    return true;
+  }
+  return false;
+}
+
+// A pack that is not the live one is unlinked by an open that gets the
+// writer lock; the cache is not reset for it: what else is there stays.
+bool stray_pack_removed(const std::string &dir) {
+  std::filesystem::create_directories(dir + "/keep");
+  const std::string stray = dir + "/pack.7";
+  const int fd = open(stray.c_str(), O_WRONLY | O_CREAT, 0600);
+  assert(fd >= 0 && close(fd) == 0);
+  (void) PackCas::open(dir);
+  return !std::filesystem::exists(stray) &&
+         std::filesystem::exists(dir + "/keep");
+}
+
+#ifdef __linux__
+// the cache that another process resets when flock() is next called
+const std::string *overlap = nullptr;
+
+// Another process's reset lands inside an open that has opened the
+// directory: its pack is not found there, and the path names the other
+// process's new cache. The open must not remove that cache for a failure
+// of its own, nor clean it up by the old cache's generation (compacted:
+// the old cache's live pack is pack.1, the new one's pack.0); it opens what
+// is at the path.
+bool overlapped_open(const std::string &dir, bool compacted) {
+  {
+    auto old = PackCas::open(dir);
+    store(*old, "old");
+    if (compacted) {
+      compact(*old);
+    }
+  }
+  overlap = &dir;
+  auto cas = PackCas::open(dir);
+  assert(overlap == nullptr);
+  return cas->has(blake3_hash("fresh")) && fresh_reads(dir, "fresh");
+}
+
+// how often fstat() misreported a directory's inode number; -1: it does not
+int misreports = -1;
+
+// Where a descriptor and its path never agree about a directory, open()
+// must not take every failed attempt for one that a reset overlapped, and
+// go round for ever. The pack's name is taken by a directory, so that the
+// attempt fails after it has opened the cache directory. The open must end,
+// with a new cache or with an error: the count in fstat() ends one that
+// does not. That fstat() was reached is part of the row.
+bool disagreeing_identities(const std::string &dir) {
+  std::filesystem::create_directories(dir + "/pack.0");
+  misreports = 0;
+  const bool ended = in_child([&] {
+    try {
+      (void) PackCas::open(dir);
+    } catch (const std::exception &) {
+    }
+    return misreports > 0;
+  });
+  misreports = -1;
+  return ended;
+}
+#endif
+
 } // namespace
+
+#ifdef __linux__
+// interposes PackCas's fstat(), under the name the headers give it here.
+// The count ends an open that believes the misreport and goes round.
+extern "C" __attribute__((visibility("default"))) int
+fstat(int fd, struct stat *out) noexcept {
+  const int res = static_cast<int>(syscall(SYS_fstat, fd, out));
+  if (res == 0 && misreports >= 0 && S_ISDIR(out->st_mode)) {
+    assert(++misreports < 100);
+    out->st_ino++;
+  }
+  return res;
+}
+
+// interposes PackCas's flock(): open() calls it once the index, the
+// directory and the lock file are open, and maps the pack after it. In a
+// namespace, so that the name does not hide fcntl.h's struct flock.
+namespace interposed {
+extern "C" __attribute__((visibility("default"))) int flock(int fd, int op) {
+  if (overlap != nullptr) {
+    const std::string &dir = *overlap;
+    overlap = nullptr;
+    assert(replace(dir, 0));
+  }
+  return static_cast<int>(syscall(SYS_flock, fd, op));
+}
+} // namespace interposed
+#endif
 
 int main(int argc, char **argv) {
   const std::string dir =
       argc > 1 ? argv[1] : make_test_dir("packcas-reset-test");
+  alarm(kBound);
   unmapped_generation(dir + "/map");
   // the compaction creates pack.1, with O_TRUNC
   assert(compaction(dir + "/create", false, false, 1));
@@ -133,6 +242,14 @@ int main(int argc, char **argv) {
   assert(compaction(dir + "/retire", true, false, 0));
   // and pack.1 when it fails
   assert(compaction(dir + "/fail", true, true, 1));
+  // under a regular file no cache can be made
+  assert(open_fails(dir + "/fail/lock/cache"));
+  assert(stray_pack_removed(dir + "/stray"));
+#ifdef __linux__
+  assert(overlapped_open(dir + "/open", false));
+  assert(overlapped_open(dir + "/compacted", true));
+  assert(disagreeing_identities(dir + "/identities"));
+#endif
   printf("reset ok\n");
   return 0;
 }

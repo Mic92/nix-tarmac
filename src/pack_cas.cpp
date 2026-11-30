@@ -1,6 +1,7 @@
 #include "pack_cas.hpp"
 
 #include <blake3.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <lmdb.h>
 #include <lz4.h>
@@ -283,6 +284,31 @@ auto open_at(int dir_fd, const std::string &name, int flags) -> int {
   return ::openat(dir_fd, name.c_str(), flags, kFileMode);
 }
 
+// whether path still names the directory that dir_fd has open
+auto names_dir(const std::string &path, int dir_fd) -> bool {
+  struct stat named {};
+  if (stat(path.c_str(), &named) != 0) {
+    return false;
+  }
+  const auto is_named = [&named](int fd) {
+    struct stat held {};
+    return fstat(fd, &held) == 0 && held.st_dev == named.st_dev &&
+           held.st_ino == named.st_ino;
+  };
+  if (is_named(dir_fd)) {
+    return true;
+  }
+  // A difference is believed only if a descriptor of what the path names
+  // now shows none. Where a descriptor and its path never agree, every
+  // attempt would look replaced and open() would go round for ever.
+  const int now = open_file(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  const bool believed = now >= 0 && is_named(now);
+  if (now >= 0) {
+    close(now);
+  }
+  return !believed;
+}
+
 } // namespace
 
 struct PackCas::Impl {
@@ -542,11 +568,17 @@ struct PackCas::Impl {
     mdb_check(mdb_put(txn, meta, &key, &val, 0), "mdb_put format");
   }
 
-  // only safe with the writer lock
+  // only safe with the writer lock. Lists and unlinks through the
+  // descriptor, as the packs are opened: after a reset dir names another
+  // cache, whose live pack may have another number.
   void cleanup_orphans(uint64_t live_gen) const {
-    namespace fs = std::filesystem;
-    for (const auto &entry : fs::directory_iterator(dir)) {
-      const auto name = entry.path().filename().string();
+    DIR *entries =
+        fdopendir(open_at(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (entries == nullptr) {
+      return;
+    }
+    while (const dirent *entry = readdir(entries)) {
+      const std::string_view name = entry->d_name;
       if (!name.starts_with(kPackPrefix)) {
         continue;
       }
@@ -559,9 +591,10 @@ struct PackCas::Impl {
         continue;
       }
       if (gen != live_gen) {
-        unlink(entry.path().c_str());
+        unlinkat(dir_fd, entry->d_name, 0);
       }
     }
+    closedir(entries);
   }
 };
 
@@ -570,17 +603,32 @@ PackCas::PackCas(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 PackCas::~PackCas() = default;
 
 auto PackCas::open(const std::string &dir) -> std::unique_ptr<PackCas> {
-  try {
-    return open_once(dir);
-  } catch (const std::exception &) {
-    std::error_code err;
-    std::filesystem::remove_all(dir, err);
-    return open_once(dir);
+  for (bool reset = false;;) {
+    auto impl = std::make_unique<Impl>();
+    try {
+      open_once(dir, impl.get());
+    } catch (const std::exception &) {
+      // Another process's reset removed the directory this attempt had
+      // opened, so its pack was not found there. The path may name that
+      // process's new cache by now, and the failure says nothing about it:
+      // open again and remove nothing. While the descriptor is open, no new
+      // directory gets the old one's inode number.
+      if (impl->dir_fd >= 0 && !names_dir(dir, impl->dir_fd)) {
+        continue;
+      }
+      if (reset) {
+        throw;
+      }
+      reset = true;
+      std::error_code err;
+      std::filesystem::remove_all(dir, err);
+      continue;
+    }
+    return std::unique_ptr<PackCas>(new PackCas(std::move(impl)));
   }
 }
 
-auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
-  auto impl = std::make_unique<Impl>();
+void PackCas::open_once(const std::string &dir, Impl *impl) {
   impl->dir = dir;
   std::filesystem::create_directories(dir);
   const std::string idx_dir = dir + "/index";
@@ -627,8 +675,6 @@ auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
   if (!impl->mapping_for(gen, true)) {
     throw std::runtime_error("cannot map pack");
   }
-
-  return std::unique_ptr<PackCas>(new PackCas(std::move(impl)));
 }
 
 auto PackCas::put(std::string_view data) -> std::string {
