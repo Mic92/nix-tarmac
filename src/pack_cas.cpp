@@ -73,6 +73,11 @@ constexpr std::string_view kFormat = "2";
 }
 
 void mdb_check(int res, const char *what) {
+  // lmdb.h: the index is damaged, or in a format this LMDB does not read
+  if (res == MDB_INVALID || res == MDB_CORRUPTED || res == MDB_PAGE_NOTFOUND ||
+      res == MDB_VERSION_MISMATCH) {
+    throw CorruptError(std::string(what) + ": " + mdb_strerror(res));
+  }
   if (res != MDB_SUCCESS) {
     throw std::runtime_error(std::string(what) + ": " + mdb_strerror(res));
   }
@@ -619,7 +624,7 @@ auto PackCas::open(const std::string &dir) -> std::unique_ptr<PackCas> {
     auto impl = std::make_unique<Impl>();
     try {
       open_once(dir, impl.get());
-    } catch (const std::exception &) {
+    } catch (const std::exception &failure) {
       // Another process's reset removed the directory this attempt had
       // opened, so its pack was not found there. The path may name that
       // process's new cache by now, and the failure says nothing about it:
@@ -632,6 +637,11 @@ auto PackCas::open(const std::string &dir) -> std::unique_ptr<PackCas> {
       // either, which is the lock's holder's to write: remove nothing.
       if (reset || impl->lock_denied) {
         throw;
+      }
+      if (dynamic_cast<const CorruptError *>(&failure) == nullptr) {
+        // any other failure says nothing about the cache's content: the cache
+        // stays, and the error says where it is
+        throw std::runtime_error("cache " + dir + ": " + failure.what());
       }
       reset = true;
       std::error_code err;
@@ -662,8 +672,18 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
   mdb_check(mdb_txn_begin(impl->env, nullptr, 0, &txn), "txn_begin");
   uint64_t gen = 0;
   try {
-    mdb_check(mdb_dbi_open(txn, "blobs", MDB_CREATE, &impl->blobs), "dbi_open");
-    mdb_check(mdb_dbi_open(txn, "meta", MDB_CREATE, &impl->meta), "dbi_open");
+    // The main database holds nothing but the two names created here, and
+    // its flags are never set: for a sound index mdb_dbi_open cannot return
+    // these two codes. Elsewhere MDB_INCOMPATIBLE is a caller's error.
+    const auto open_dbi = [&](const char *name, MDB_dbi *dbi) {
+      const int res = mdb_dbi_open(txn, name, MDB_CREATE, dbi);
+      if (res == MDB_INCOMPATIBLE || res == MDB_PAGE_FULL) {
+        throw CorruptError(std::string("dbi_open: ") + mdb_strerror(res));
+      }
+      mdb_check(res, "dbi_open");
+    };
+    open_dbi("blobs", &impl->blobs);
+    open_dbi("meta", &impl->meta);
     impl->check_format(txn);
     gen = impl->read_gen(txn);
   } catch (...) {
