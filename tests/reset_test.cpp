@@ -19,7 +19,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 
 namespace {
 
@@ -46,6 +45,19 @@ void store(PackCas &cas, const std::string &data) {
 
 void compact(PackCas &cas) {
   cas.compact([](std::string_view) { return true; });
+}
+
+// whether call fails with ReplacedError; says what it did instead
+template <typename Call> bool refused(const char *what, Call call) {
+  try {
+    call();
+    fprintf(stderr, "%s: returned\n", what);
+  } catch (const ReplacedError &) {
+    return true;
+  } catch (const std::exception &err) {
+    fprintf(stderr, "%s: %s\n", what, err.what());
+  }
+  return false;
 }
 
 // Another process's open() finds the index damaged and resets the cache,
@@ -96,7 +108,7 @@ void unmapped_generation(const std::string &dir) {
   const auto stale_put = [&](const char *data) {
     try {
       (void) stale->put(data);
-    } catch (const std::system_error &) {
+    } catch (const ReplacedError &) {
     }
   };
   stale_put("a1");
@@ -106,6 +118,11 @@ void unmapped_generation(const std::string &dir) {
   }));
   stale_put("a2");
   assert(fresh_reads(dir, "b1"));
+  // a blob of the generation it cannot map is not read either
+  assert(refused("get", [&] {
+    std::string out;
+    (void) stale->get(blake3_hash("stale"), out);
+  }));
 }
 
 // The old handle compacts under the old lock, and the new cache's live
@@ -151,6 +168,20 @@ bool stray_pack_removed(const std::string &dir) {
   (void) PackCas::open(dir);
   return !std::filesystem::exists(stray) &&
          std::filesystem::exists(dir + "/keep");
+}
+
+// Another process resets the cache inside a handle's batch. The handle's
+// writes still return, into the removed cache, and its batch ends; a
+// compaction, which fails, says that the cache was replaced.
+void replaced_named(const std::string &dir) {
+  auto stale = PackCas::open(dir);
+  (void) stale->put("old");
+  assert(replace(dir, 0));
+  stale->meta_put("record", "new");
+  stale->meta_del("record");
+  stale->sync();
+  assert(refused("compact", [&] { compact(*stale); }));
+  assert(refused("check_live", [&] { stale->check_live(); }));
 }
 
 #ifdef __linux__
@@ -245,6 +276,7 @@ int main(int argc, char **argv) {
   // under a regular file no cache can be made
   assert(open_fails(dir + "/fail/lock/cache"));
   assert(stray_pack_removed(dir + "/stray"));
+  replaced_named(dir + "/replaced");
 #ifdef __linux__
   assert(overlapped_open(dir + "/open", false));
   assert(overlapped_open(dir + "/compacted", true));

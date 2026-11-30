@@ -466,6 +466,13 @@ struct PackCas::Impl {
 
   void unlock_writer() const { flock(lock_fd, LOCK_UN); }
 
+  void check_live() const {
+    if (!names_dir(dir, dir_fd)) {
+      throw ReplacedError("the cache at " + dir +
+                          " was reset after this process opened it");
+    }
+  }
+
   void begin_batch() {
     lock_writer();
     try {
@@ -481,6 +488,7 @@ struct PackCas::Impl {
         wtxn = nullptr;
       }
       unlock_writer();
+      check_live();
       throw;
     }
   }
@@ -543,6 +551,7 @@ struct PackCas::Impl {
         return true;
       }
     }
+    check_live();
     throw std::runtime_error("pack generation churn");
   }
 
@@ -772,6 +781,8 @@ void PackCas::sync() {
   }
 }
 
+void PackCas::check_live() const { impl_->check_live(); }
+
 auto PackCas::pack_size() -> uint64_t { return impl_->current()->file_size(); }
 
 void PackCas::compact(const std::function<bool(std::string_view)> &live) {
@@ -849,6 +860,7 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
       unlinkat(impl.dir_fd, new_name.c_str(), 0);
     }
     impl.unlock_writer();
+    impl.check_live();
     throw;
   }
 }

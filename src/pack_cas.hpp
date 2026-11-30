@@ -14,6 +14,13 @@ struct CorruptError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// The path no longer names the directory this PackCas opened: a reset
+// replaced the cache. The handle still reads and writes the removed cache,
+// where no later process finds what it writes.
+struct ReplacedError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 // LMDB index (BLAKE3 -> offset/length) plus an append-only packfile read
 // through a shared mmap: lock-free reads from any process, writes batch
 // under an flock. Blobs are LZ4-compressed when that shrinks them; hashes
@@ -22,6 +29,9 @@ struct CorruptError : std::runtime_error {
 class PackCas {
 public:
   static auto open(const std::string &dir) -> std::unique_ptr<PackCas>;
+  // throws ReplacedError unless dir still names the directory this PackCas
+  // opened
+  void check_live() const;
   ~PackCas();
 
   PackCas(const PackCas &) = delete;
