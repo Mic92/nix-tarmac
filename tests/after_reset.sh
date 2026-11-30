@@ -3,7 +3,8 @@
 # A nix has a cache open while another process resets it. A nix that does
 # not use the cache again exits 0; if its tarmac:// store handed out a path
 # of that cache, it says at exit, once, that the cache was reset. A write
-# that ends in the removed cache fails with the error that it was reset.
+# that ends in the removed cache, and a lookup that finds its path there,
+# fail with the error that the cache was reset.
 # Each row is one nix on a cache of its own: it evaluates `taken`, runs
 # through builtins.exec a second nix that resets the cache, and evaluates
 # the rest.
@@ -60,11 +61,12 @@ apply() {
     --file "$work/lib.nix" --apply "lib: with lib; $2"
 }
 
-# row NAME WRITTEN EXPR SAID: another process evaluates WRITTEN first
+# row NAME WRITTEN EXPR SAID [STATUS PRINTS]: another process evaluates
+# WRITTEN first
 row() {
   export cache=$work/$1
   apply "tarmac://$cache" "$2" >/dev/null
-  judge "$1" 0 '/nix/store/*' "$4" apply "tarmac://$cache" "$3" --raw
+  judge "$1" "${5:-0}" "${6-/nix/store/*}" "$4" apply "tarmac://$cache" "$3" --raw
 }
 
 # a path taken before the reset, at each place the store hands one out
@@ -75,12 +77,17 @@ row found-file 'file "found-file"' 'let path = file "found-file"; in after path 
 # two paths of one store are said once; without a reset nothing is said
 row twice null 'let path = drv "twice"; in after (builtins.seq (file "twice") path) path' 1
 row none null 'drv "none"' 0
-# a path looked up only after the reset is found, in the removed cache
-row looked 'drv "looked"' 'after null (drv "looked")' 1
-# two stores in one nix, each hands out a path; the source's cache is reset
+# a path looked up only after the reset is found in the removed cache: the
+# lookup fails
+row looked 'drv "looked"' 'after null (drv "looked")' 1 1 ''
+row looked-file 'file "looked-file"' 'after null (file "looked-file")' 1 1 ''
+# three stores in one nix, each hands out a path; the cache that is reset is
+# the one the nix evaluates in and does not use again
 export cache=$work/two-stores
+apply "tarmac://$work/two-stores-from" 'file "two"' >/dev/null
 judge two-stores 0 '' 1 nix copy "${nixargs[@]}" "${unsafe[@]}" --impure \
-  --from "tarmac://$cache" --to "tarmac://$work/two-stores-to" \
+  --eval-store "tarmac://$cache" \
+  --from "tarmac://$work/two-stores-from" --to "tarmac://$work/two-stores-to" \
   --expr "with import $work/lib.nix; let path = file \"two\"; in after path path"
 
 # nix-instantiate, which buffers what it prints

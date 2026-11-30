@@ -336,6 +336,7 @@ struct TarmacStore : nix::Store {
       state->store.cas().meta_del(metaKey(kPathPrefix, path));
       return std::nullopt;
     }
+    state->store.cas().check_live();
     tookPath();
     state->store.touchRoot(rec.root_id, rec.root_type == 'd');
     return rec;
@@ -351,6 +352,7 @@ struct TarmacStore : nix::Store {
       state->store.cas().meta_del(metaKey(kDrvPrefix, path));
       return std::nullopt;
     }
+    state->store.cas().check_live();
     tookPath();
     state->store.touchRoot(*id, false);
     return id;
