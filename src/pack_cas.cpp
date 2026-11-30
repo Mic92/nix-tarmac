@@ -471,7 +471,6 @@ struct PackCas::Impl {
     committed_end = end;
     mapping->size = end;
     unlock_writer();
-    mdb_check(mdb_env_sync(env, 1), "env_sync");
   }
 
   void abort_batch() {
@@ -737,6 +736,7 @@ void PackCas::sync() {
   if (impl_->wtxn != nullptr) {
     impl_->commit_batch();
   }
+  mdb_check(mdb_env_sync(impl_->env, 1), "env_sync");
 }
 
 auto PackCas::pack_size() -> uint64_t { return impl_->current()->file_size(); }

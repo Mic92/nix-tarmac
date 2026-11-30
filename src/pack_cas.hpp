@@ -39,6 +39,8 @@ public:
   // The first put() opens a batch, which holds the writer lock. batch()
   // commits what fill wrote, or drops it if fill or the commit throws.
   void batch(const std::function<void()> &fill);
+  // Commits an open batch and flushes the index's meta page. Until that is
+  // flushed, a system crash can undo the last commit.
   void sync();
 
   auto pack_size() -> uint64_t;

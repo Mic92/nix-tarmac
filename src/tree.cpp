@@ -453,6 +453,7 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
     throw;
   }
 
+  store.sync();
   res.last_modified = newest;
   store.maybeGc();
   return res;
