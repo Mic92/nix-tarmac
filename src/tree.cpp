@@ -322,8 +322,8 @@ auto split_path(std::string_view path)
   return comps;
 }
 
-void apply_item(TreeStore &store, MemNode &root, TarItem &item,
-                IngestResult &res) {
+void apply_item(PackCas &cas, PackCas::Staging &staging, MemNode &root,
+                TarItem &item, IngestResult &res) {
   const auto comps = split_path(item.path);
   if (!comps) {
     throw std::runtime_error("path '" + item.path + "' too long");
@@ -342,7 +342,7 @@ void apply_item(TreeStore &store, MemNode &root, TarItem &item,
     add_node(root, *comps, item.path, {});
   } else {
     add_node(root, *comps, item.path,
-             {item.type, store.putBlob(item.data), {}});
+             {item.type, cas.stage(staging, item.data), {}});
     res.files++;
   }
 }
@@ -421,6 +421,7 @@ auto TreeStore::hasTree(const std::string &tree_id) -> bool {
 
 auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
   const ArchivePtr guard(arc, archive_read_free);
+  const auto staging = store.cas().new_staging();
   ItemQueue queue;
   int64_t newest = 0; // the producer's until it is joined
   std::jthread producer([&] -> void {
@@ -433,25 +434,27 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
   });
 
   IngestResult res;
+  MemNode root;
   try {
-    store.batch([&] -> void {
-      MemNode root;
-      TarItem item;
-      while (queue.pop(item)) {
-        apply_item(store, root, item, res);
-      }
-      producer.join();
-      if (queue.err) {
-        std::rethrow_exception(queue.err);
-      }
-      res.root = flush_tree(store, root);
-      store.registerRoot(res.root);
-    });
+    TarItem item;
+    while (queue.pop(item)) {
+      apply_item(store.cas(), *staging, root, item, res);
+    }
   } catch (...) {
     queue.close(); // unblock the producer so jthread can join
     throw;
   }
+  producer.join();
+  if (queue.err) {
+    std::rethrow_exception(queue.err);
+  }
 
+  // from here on nothing waits for the input
+  store.batch([&] -> void {
+    store.cas().take_in(*staging);
+    res.root = flush_tree(store, root);
+    store.registerRoot(res.root);
+  });
   store.sync();
   res.last_modified = newest;
   return res;

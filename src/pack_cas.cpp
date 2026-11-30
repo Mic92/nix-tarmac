@@ -10,13 +10,15 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <functional>
@@ -30,6 +32,7 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -118,6 +121,21 @@ void decompress(std::string_view stored, uint64_t raw_len, std::string &out) {
   if (produced < 0 || std::cmp_not_equal(produced, raw_len)) {
     throw CorruptError("corrupt compressed blob");
   }
+}
+
+// what the pack stores for a blob: data itself unless buf got smaller
+auto compress(std::string_view data, std::string &buf) -> std::string_view {
+  if (data.size() < kMinCompressSize ||
+      data.size() > static_cast<size_t>(LZ4_MAX_INPUT_SIZE)) {
+    return data;
+  }
+  // capacity < input: LZ4 fails instead of producing a larger blob
+  buf.resize(data.size() - 1);
+  const int packed = LZ4_compress_default(data.data(), buf.data(),
+                                          static_cast<int>(data.size()),
+                                          static_cast<int>(buf.size()));
+  return packed > 0 ? std::string_view(buf.data(), static_cast<size_t>(packed))
+                    : data;
 }
 
 // aborts the txn unless it is the caller-owned write txn
@@ -288,6 +306,23 @@ auto open_file(const std::string &path, int flags) -> int {
 
 } // namespace
 
+struct PackCas::Staging {
+  // where the bytes of a blob are: in `file`, or in the pack that has it,
+  // which stays open when a collection drops the blob
+  struct Blob {
+    std::string hash;
+    uint64_t off;
+    uint64_t len;
+    uint64_t raw_len;
+    std::shared_ptr<Mapping> from;
+  };
+  std::shared_ptr<Mapping> file = std::make_shared<Mapping>(); // not mapped
+  uint64_t end = 0;                                            // of `file`
+  std::deque<Blob> blobs;
+  std::unordered_set<std::string_view> seen; // the hashes in `blobs`
+  std::string compress_buf;
+};
+
 struct PackCas::Impl {
   std::string dir;
   MDB_env *env = nullptr;
@@ -455,6 +490,15 @@ struct PackCas::Impl {
     }
   }
 
+  void join_batch() {
+    if (wtxn == nullptr) {
+      begin_batch();
+    } else if (batch_txn() == nullptr) {
+      throw std::logic_error(
+          "pack write batch is open in another thread; serialize writers");
+    }
+  }
+
   // a file's own sync need not put its directory entry on disk
   void sync_dir() const {
     if (fsync(dir_fd) < 0) {
@@ -556,21 +600,10 @@ struct PackCas::Impl {
 
   // only safe with the writer lock
   void cleanup_orphans(uint64_t live_gen) const {
-    namespace fs = std::filesystem;
-    for (const auto &entry : fs::directory_iterator(dir)) {
+    const auto live = std::string(kPackPrefix) + std::to_string(live_gen);
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
       const auto name = entry.path().filename().string();
-      if (!name.starts_with(kPackPrefix)) {
-        continue;
-      }
-      const auto num = std::string_view(name).substr(kPackPrefix.size());
-      uint64_t gen = 0;
-      const char *num_end = std::to_address(num.end());
-      auto [last, err] =
-          std::from_chars(std::to_address(num.begin()), num_end, gen);
-      if (err != std::errc{} || last != num_end) {
-        continue;
-      }
-      if (gen != live_gen) {
+      if (name.starts_with(kPackPrefix) && name != live) {
         unlink(entry.path().c_str());
       }
     }
@@ -655,29 +688,12 @@ auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
 auto PackCas::put(std::string_view data) -> std::string {
   std::string hash = blake3_hash(data);
   auto &impl = *impl_;
-  if (impl.wtxn == nullptr) {
-    impl.begin_batch();
-  } else if (impl.batch_txn() == nullptr) {
-    throw std::logic_error(
-        "pack write batch is open in another thread; serialize writers");
-  }
+  impl.join_batch();
   IndexEntry entry{};
   if (impl.lookup(hash, entry, nullptr)) {
     return hash;
   }
-  std::string_view stored = data;
-  std::string &cbuf = impl.compress_buf;
-  if (data.size() >= kMinCompressSize &&
-      data.size() <= static_cast<size_t>(LZ4_MAX_INPUT_SIZE)) {
-    // capacity < input: LZ4 fails instead of producing a larger blob
-    cbuf.resize(data.size() - 1);
-    const int packed = LZ4_compress_default(data.data(), cbuf.data(),
-                                            static_cast<int>(data.size()),
-                                            static_cast<int>(cbuf.size()));
-    if (packed > 0) {
-      stored = {cbuf.data(), static_cast<size_t>(packed)};
-    }
-  }
+  const std::string_view stored = compress(data, impl.compress_buf);
   pwrite_all(impl.current()->pack_fd, stored, impl.end);
   entry = {impl.end, stored.size(), data.size()};
   MDB_val key = to_val(hash);
@@ -686,6 +702,75 @@ auto PackCas::put(std::string_view data) -> std::string {
             "mdb_put");
   impl.end += stored.size();
   return hash;
+}
+
+auto PackCas::new_staging() -> std::shared_ptr<Staging> {
+  auto staging = std::make_shared<Staging>();
+  // cleanup_orphans() takes the file if we die before the unlink
+  std::string path =
+      impl_->dir + "/" + std::string(kPackPrefix) + "staging.XXXXXX";
+  staging->file->pack_fd = mkostemp(path.data(), O_CLOEXEC);
+  if (staging->file->pack_fd < 0) {
+    sys_err("create " + path);
+  }
+  unlink(path.c_str());
+  return staging;
+}
+
+auto PackCas::stage(Staging &staging, std::string_view data) -> std::string {
+  std::string hash = blake3_hash(data);
+  if (!staging.seen.contains(hash)) {
+    IndexEntry entry{};
+    std::shared_ptr<Mapping> from;
+    if (!impl_->locate(hash, entry, from)) {
+      const std::string_view stored = compress(data, staging.compress_buf);
+      pwrite_all(staging.file->pack_fd, stored, staging.end);
+      entry = {staging.end, stored.size(), data.size()};
+      staging.end += stored.size();
+      from = staging.file;
+    }
+    staging.blobs.push_back(
+        {hash, entry.off, entry.len, entry.raw_len, std::move(from)});
+    staging.seen.insert(staging.blobs.back().hash);
+  }
+  return hash;
+}
+
+void PackCas::take_in(const Staging &staging) {
+  auto &impl = *impl_;
+  impl.join_batch();
+  const int pack_fd = impl.current()->pack_fd;
+  std::string buf;
+  int run_fd = -1; // adjacent blobs are copied at once
+  uint64_t run_off = 0;
+  uint64_t run_len = 0;
+  const auto copy_run = [&] -> void {
+    while (run_len > 0) {
+      buf.resize(std::min<uint64_t>(run_len, kCompactChunk));
+      pread_all(run_fd, buf, run_off);
+      pwrite_all(pack_fd, buf, impl.end);
+      impl.end += buf.size();
+      run_off += buf.size();
+      run_len -= buf.size();
+    }
+  };
+  for (const auto &blob : staging.blobs) {
+    IndexEntry entry{impl.end + run_len, blob.len, blob.raw_len};
+    MDB_val key = to_val(blob.hash);
+    MDB_val val{sizeof(entry), &entry};
+    const int res = mdb_put(impl.wtxn, impl.blobs, &key, &val, MDB_NOOVERWRITE);
+    if (res == MDB_KEYEXIST) {
+      continue;
+    }
+    mdb_check(res, "mdb_put");
+    if (blob.from->pack_fd != run_fd || blob.off != run_off + run_len) {
+      copy_run();
+      run_fd = blob.from->pack_fd;
+      run_off = blob.off;
+    }
+    run_len += blob.len;
+  }
+  copy_run();
 }
 
 // pread: immune to truncation, unlike the mmap

@@ -33,14 +33,23 @@ public:
   auto operator=(PackCas &&) -> PackCas & = delete;
 
   [[nodiscard]] auto put(std::string_view data) -> std::string;
+  // put() in two steps, so that only the second needs the writer lock:
+  // stage() hashes and compresses into an unlinked file, take_in() writes
+  // to the pack what the index still lacks.
+  struct Staging;
+  [[nodiscard]] auto new_staging() -> std::shared_ptr<Staging>;
+  [[nodiscard]] auto stage(Staging &staging, std::string_view data)
+      -> std::string;
+  void take_in(const Staging &staging);
   [[nodiscard]] auto get(std::string_view hash, std::string &out) -> bool;
   // out points into the mmap (raw blobs) or into scratch (compressed)
   [[nodiscard]] auto get_view(std::string_view hash, std::string &scratch,
                               std::string_view &out) -> bool;
   [[nodiscard]] auto size(std::string_view hash, uint64_t &out) -> bool;
   [[nodiscard]] auto has(std::string_view hash) -> bool;
-  // The first put() opens a batch, which holds the writer lock. batch()
-  // commits what fill wrote, or drops it if fill or the commit throws.
+  // The first put() or take_in() opens a batch, which holds the writer
+  // lock. batch() commits what fill wrote, or drops it if fill or the commit
+  // throws.
   void batch(const std::function<void()> &fill);
   // Commits an open batch and flushes the index's meta page. Until that is
   // flushed, a system crash can undo the last commit.
