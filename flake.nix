@@ -69,7 +69,7 @@
         }
         // nixpkgs.lib.optionalAttrs nixpkgs.legacyPackages.${system}.stdenv.hostPlatform.isLinux {
           # run on Linux only so far
-          inherit (scope) fetch-tree;
+          inherit (scope) fetch-tree eval-store;
         }
       );
 

@@ -84,5 +84,12 @@ lib.makeScope newScope (
       nix = nixVersions.latest;
       plugin = self.default;
     };
+
+    # an object stored through the eval store is one synchronous flush of
+    # the index
+    eval-store = self.callPackage ./eval-store.nix {
+      nix = nixVersions.latest;
+      plugin = self.default;
+    };
   }
 )
