@@ -504,6 +504,7 @@ struct PackCas::Impl {
     committed_end = end;
     mapping->size = end;
     unlock_writer();
+    check_live();
   }
 
   void abort_batch() {
@@ -872,6 +873,9 @@ void PackCas::meta_put(std::string_view key, std::string_view val) {
   MDB_val mval = to_val(val);
   mdb_check(mdb_put(txn.get(), impl.meta, &mkey, &mval, 0), "mdb_put meta");
   txn.commit();
+  if (impl.batch_txn() == nullptr) {
+    impl.check_live();
+  }
 }
 
 auto PackCas::meta_get(std::string_view key, std::string &out) -> bool {
@@ -897,6 +901,9 @@ void PackCas::meta_del(std::string_view key) {
     mdb_check(res, "mdb_del meta");
   }
   txn.commit();
+  if (impl.batch_txn() == nullptr) {
+    impl.check_live();
+  }
 }
 
 void PackCas::meta_scan(

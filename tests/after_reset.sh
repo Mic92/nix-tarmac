@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # usage: after_reset.sh PLUGIN_DIR WORK_DIR
-# A nix has a cache open while another process resets it. The nix goes on as
-# before, in the removed cache, and exits 0; if its tarmac:// store handed
-# out a path of that cache, it says at exit, once, that the cache was reset.
+# A nix has a cache open while another process resets it. A nix that does
+# not use the cache again exits 0; if its tarmac:// store handed out a path
+# of that cache, it says at exit, once, that the cache was reset. A write
+# that ends in the removed cache fails with the error that it was reset.
 # Each row is one nix on a cache of its own: it evaluates `taken`, runs
 # through builtins.exec a second nix that resets the cache, and evaluates
 # the rest.
@@ -37,14 +38,14 @@ rec {
 EOF
 
 failed=0
-# judge NAME PRINTS SAID COMMAND...: the command must exit 0, print what
-# matches PRINTS and say SAID times that its cache was reset
+# judge NAME STATUS PRINTS SAID COMMAND...: the command must exit with STATUS,
+# print what matches PRINTS and say SAID times that its cache was reset
 judge() {
-  local name=$1 prints=$2 said=$3 status=0 out count
-  shift 3
+  local name=$1 wanted=$2 prints=$3 said=$4 status=0 out count
+  shift 4
   out=$("$@" 2>"$work/$name.err") || status=$?
   count=$(grep -c "was reset after this process opened it" "$work/$name.err") || true
-  if [[ $status == 0 && $out == $prints && $count == "$said" ]]; then
+  if [[ $status == "$wanted" && $out == $prints && $count == "$said" ]]; then
     echo "OK $name"
     return
   fi
@@ -63,7 +64,7 @@ apply() {
 row() {
   export cache=$work/$1
   apply "tarmac://$cache" "$2" >/dev/null
-  judge "$1" '/nix/store/*' "$4" apply "tarmac://$cache" "$3" --raw
+  judge "$1" 0 '/nix/store/*' "$4" apply "tarmac://$cache" "$3" --raw
 }
 
 # a path taken before the reset, at each place the store hands one out
@@ -78,22 +79,22 @@ row none null 'drv "none"' 0
 row looked 'drv "looked"' 'after null (drv "looked")' 1
 # two stores in one nix, each hands out a path; the source's cache is reset
 export cache=$work/two-stores
-judge two-stores '' 1 nix copy "${nixargs[@]}" "${unsafe[@]}" --impure \
+judge two-stores 0 '' 1 nix copy "${nixargs[@]}" "${unsafe[@]}" --impure \
   --from "tarmac://$cache" --to "tarmac://$work/two-stores-to" \
   --expr "with import $work/lib.nix; let path = file \"two\"; in after path path"
 
 # nix-instantiate, which buffers what it prints
 export cache=$work/instantiate
-judge instantiate '/nix/store/*' 1 nix-instantiate --eval --read-write-mode --raw \
+judge instantiate 0 '/nix/store/*' 1 nix-instantiate --eval --read-write-mode --raw \
   --plugin-files "$plugin" "${unsafe[@]}" --store "tarmac://$cache" \
   -E "with import $work/lib.nix; let path = drv \"instantiate\"; in after path path"
 
-# the tarball fetcher, whose cache is reset between two fetches, fetches the
-# second tarball all the same; it hands out no path of that cache
+# the tarball fetcher, whose cache is reset between two fetches, fails to
+# store the second tarball: its write ends in the removed cache
 fetch() {
   export XDG_CACHE_HOME=$work/$1/xdg
   export cache=$XDG_CACHE_HOME/nix/tarmac
-  judge "$1" b 0 apply "$2" 'after (read "a") (read "b")' --raw
+  judge "$1" 1 '' 1 apply "$2" 'after (read "a") (read "b")' --raw
 }
 fetch fetch "tarmac://$work/fetch/store"
 fetch fetch-local "$work/fetch-local/store"

@@ -171,15 +171,23 @@ bool stray_pack_removed(const std::string &dir) {
 }
 
 // Another process resets the cache inside a handle's batch. The handle's
-// writes still return, into the removed cache, and its batch ends; a
-// compaction, which fails, says that the cache was replaced.
+// writes inside the batch still return; the commit, which ends them in the
+// removed cache, is refused, and leaves no batch and the writer lock free.
+// A write by itself is then refused, and so is a compaction, which fails.
 void replaced_named(const std::string &dir) {
   auto stale = PackCas::open(dir);
   (void) stale->put("old");
+  const int lock = open((dir + "/lock").c_str(), O_RDWR);
   assert(replace(dir, 0));
   stale->meta_put("record", "new");
   stale->meta_del("record");
-  stale->sync();
+  assert(refused("sync", [&] { stale->sync(); }));
+#ifdef __linux__
+  assert(syscall(SYS_flock, lock, LOCK_EX | LOCK_NB) == 0);
+#endif
+  close(lock);
+  assert(refused("meta_put", [&] { stale->meta_put("record", "new"); }));
+  assert(refused("meta_del", [&] { stale->meta_del("record"); }));
   assert(refused("compact", [&] { compact(*stale); }));
   assert(refused("check_live", [&] { stale->check_live(); }));
 }
