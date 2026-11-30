@@ -442,14 +442,18 @@ struct PackCas::Impl {
     }
   }
 
-  void commit_batch() {
+  void commit_batch(bool durable) {
     auto mapping = current();
     if (data_sync(mapping->pack_fd) < 0) {
       sys_err("fdatasync pack");
     }
     mdb_check(mdb_txn_commit(wtxn), "txn_commit");
     wtxn = nullptr;
-    mdb_check(mdb_env_sync(env, 1), "env_sync");
+    // else the meta page waits for the index's next flush: until then a
+    // crash may undo this commit, as it may a commit outside a batch
+    if (durable) {
+      mdb_check(mdb_env_sync(env, 1), "env_sync");
+    }
     committed_end = end;
     mapping->size = end;
     unlock_writer();
@@ -701,7 +705,13 @@ auto PackCas::has(std::string_view hash) -> bool {
 
 void PackCas::sync() {
   if (impl_->wtxn != nullptr) {
-    impl_->commit_batch();
+    impl_->commit_batch(true);
+  }
+}
+
+void PackCas::commit() {
+  if (impl_->wtxn != nullptr) {
+    impl_->commit_batch(false);
   }
 }
 

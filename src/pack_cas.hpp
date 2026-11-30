@@ -37,6 +37,9 @@ public:
   [[nodiscard]] auto size(std::string_view hash, uint64_t &out) -> bool;
   [[nodiscard]] auto has(std::string_view hash) -> bool;
   void sync();
+  // ends the batch like sync() without forcing the index's meta page to
+  // disk: a system crash may undo the batch, it cannot tear it
+  void commit();
 
   auto pack_size() -> uint64_t;
   void compact(const std::function<bool(std::string_view)> &live);
