@@ -12,6 +12,28 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef __linux__
+#include <sys/mman.h>
+
+// Nothing here crashes the machine, so nothing this test checks can tell
+// whether a sync reached the disk: what a reopen finds, and what a drop
+// without sync loses, is the same in the page cache. The about 60,000
+// syncs of a run (the pack's fdatasync, liblmdb's msync) only wait for the
+// disk, so here they return at once. crash_test counts the index's real
+// flushes.
+static unsigned long fdatasyncs = 0;
+static unsigned long msyncs = 0;
+extern "C" __attribute__((visibility("default"))) int fdatasync(int /*fd*/) {
+  fdatasyncs++;
+  return 0;
+}
+extern "C" __attribute__((visibility("default"))) int
+msync(void * /*addr*/, size_t /*len*/, int /*flags*/) {
+  msyncs++;
+  return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
   std::string dir = argc > 1 ? argv[1] : make_test_dir("packcas-model-test");
   uint64_t seed = argc > 2 ? std::stoull(argv[2]) : 1;
@@ -113,6 +135,10 @@ int main(int argc, char **argv) {
     std::string out;
     assert(cas->get(hash, out) && out == data);
   }
+#ifdef __linux__
+  // the cache and liblmdb called the definitions above
+  assert(fdatasyncs > 0 && msyncs > 0);
+#endif
   printf("model test ok: %zu blobs\n", model.size());
   return 0;
 }
