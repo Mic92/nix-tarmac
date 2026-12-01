@@ -3,8 +3,10 @@
 
 #include <archive.h>
 #include <archive_entry.h>
+#include <fcntl.h>
 #include <openssl/evp.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -466,6 +468,44 @@ auto ingest_tarball_file(TreeStore &store, const std::string &path)
       ARCHIVE_OK) {
     throw std::runtime_error(path + ": " + archive_err(arc.get()));
   }
+  return ingest_archive(store, arc.release());
+}
+
+auto ingest_spooled(TreeStore &store, const std::string &spool_dir,
+                    const std::string &name, std::mutex &writer,
+                    const std::function<void(int)> &fill) -> IngestResult {
+  std::string path = spool_dir + "/spool.XXXXXX";
+  const int fd = mkostemp(path.data(), O_CLOEXEC);
+  if (fd < 0) {
+    throw std::system_error(errno, std::generic_category(), "mkostemp " + path);
+  }
+  struct Closer {
+    int fd;
+    explicit Closer(int open) : fd(open) {}
+    Closer(const Closer &) = delete;
+    Closer(Closer &&) = delete;
+    auto operator=(const Closer &) -> Closer & = delete;
+    auto operator=(Closer &&) -> Closer & = delete;
+    ~Closer() { close(fd); }
+  } const closer{fd};
+  // without a name before the first byte: nothing is left behind,
+  // whatever ends the process
+  if (unlink(path.c_str()) < 0) {
+    throw std::system_error(errno, std::generic_category(), "unlink " + path);
+  }
+  fill(fd);
+  if (lseek(fd, 0, SEEK_SET) < 0) {
+    throw std::system_error(errno, std::generic_category(),
+                            "lseek a spool file in " + spool_dir);
+  }
+  ArchivePtr arc(archive_read_new(), archive_read_free);
+  archive_read_support_filter_all(arc.get());
+  archive_read_support_format_all(arc.get());
+  if (archive_read_open_fd(arc.get(), fd, kArchiveBlockSize) != ARCHIVE_OK) {
+    throw std::runtime_error("failed to read " + name + ": " +
+                             archive_err(arc.get()));
+  }
+  const std::scoped_lock lock(writer);
   return ingest_archive(store, arc.release());
 }
 

@@ -101,6 +101,15 @@ struct IngestResult {
 auto ingest_archive(TreeStore &store, struct archive *arc) -> IngestResult;
 auto ingest_tarball_file(TreeStore &store, const std::string &path)
     -> IngestResult;
+// Writes an archive with fill(fd) into a file in spool_dir that has no
+// name, then ingests it. The pack writer, which excludes every other
+// process's writes and opens of the cache, is never held while fill runs
+// (a download), only for the ingest that follows; so is `writer`, which
+// serializes this process's writers to store. Its errors call the
+// archive `name`.
+auto ingest_spooled(TreeStore &store, const std::string &spool_dir,
+                    const std::string &name, std::mutex &writer,
+                    const std::function<void(int)> &fill) -> IngestResult;
 
 class TreeWalker {
 public:

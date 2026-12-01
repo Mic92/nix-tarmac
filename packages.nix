@@ -78,5 +78,11 @@ lib.makeScope newScope (
       };
 
     plugin-dispatcher = self.mkDispatcher [ ];
+
+    # a failed tarball download reports the download's error
+    fetch-error = self.callPackage ./fetch-error.nix {
+      nix = nixVersions.latest;
+      plugin = self.default;
+    };
   }
 )

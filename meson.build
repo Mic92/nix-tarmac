@@ -42,7 +42,7 @@ executable('bench', 'bench/bench.cpp', dependencies: core_dep)
 executable('gc_bench', 'bench/gc_bench.cpp', dependencies: core_dep)
 
 foreach t : ['model_test', 'corrupt_test', 'nar_test', 'crash_test', 'gc_test',
-             'tar_semantics_test']
+             'tar_semantics_test', 'ingest_spooled_test']
   test(t, executable(t, 'tests' / t + '.cpp', dependencies: core_dep),
     timeout: 300)
 endforeach
