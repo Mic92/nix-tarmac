@@ -67,6 +67,14 @@
           inherit (scope) tests;
           inherit (scope) plugin-dispatcher;
         }
+        // nixpkgs.lib.optionalAttrs (nixpkgs.lib.hasSuffix "-linux" system) {
+          # glibc's fortified <bits/syslog.h> routes syslog() to
+          # __vsyslog_chk under Clang, to __syslog_chk under GCC; the tests
+          # interpose both, and only this check builds them with Clang
+          tests-clang = scope.tests.override {
+            inherit (nixpkgs.legacyPackages.${system}.llvmPackages) stdenv;
+          };
+        }
       );
 
       devShells = forAllSystems (
