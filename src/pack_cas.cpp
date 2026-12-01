@@ -767,10 +767,11 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
     }
     impl.write_gen(txn.get(), gen + 1);
     txn.commit();
-    mdb_check(mdb_env_sync(impl.env, 1), "env_sync");
-
+    // the index names the new pack now: a failed flush must not remove it
     close(new_fd);
     new_fd = -1;
+    mdb_check(mdb_env_sync(impl.env, 1), "env_sync");
+
     unlink(impl.pack_path(gen).c_str());
     impl.mapping_for(gen + 1, true);
     impl.committed_end = impl.end = new_off;
