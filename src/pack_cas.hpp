@@ -38,7 +38,10 @@ public:
   [[nodiscard]] auto has(std::string_view hash) -> bool;
   void sync();
   // ends the batch like sync() without forcing the index's meta page to
-  // disk: a system crash may undo the batch, it cannot tear it
+  // disk: a system crash may undo the batch, it cannot tear it. In a cache
+  // that no sync() has stored in, on a system with a boot identity, it
+  // waits for no disk, and the next open after an unclean shutdown empties
+  // the cache
   void commit();
 
   auto pack_size() -> uint64_t;
@@ -53,8 +56,9 @@ public:
       const std::function<bool(std::string_view, std::string_view)> &callback);
 
 private:
-  static auto open_once(const std::string &dir) -> std::unique_ptr<PackCas>;
   struct Impl;
+  // fills impl; after a failure impl holds what the attempt had opened
+  static void open_once(const std::string &dir, Impl *impl);
   explicit PackCas(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 };
