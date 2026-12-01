@@ -47,6 +47,17 @@ foreach t : ['model_test', 'corrupt_test', 'nar_test', 'crash_test', 'gc_test',
     timeout: 300)
 endforeach
 
+# `meson test` runs every test under tests/watchdog.cpp, which fails it
+# after 3400 s of running time; a Nix build turns the timeouts off.
+watchdog = executable('watchdog', 'tests/watchdog.cpp')
+add_test_setup('watchdog', exe_wrapper: [watchdog.full_path(), '3400'],
+  is_default: true)
+watchdog_test = executable('watchdog_test', 'tests/watchdog_test.cpp')
+test('watchdog_test', watchdog_test, args: [watchdog], timeout: 300)
+# must fail: a test that a signal killed has not passed
+test('signal_probe', watchdog_test, args: ['--child', 'kill'],
+  should_fail: true)
+
 if fuzzing
   executable('fuzz_ingest', 'fuzz/fuzz_ingest.cc',
     link_args: ['-fsanitize=fuzzer'],
