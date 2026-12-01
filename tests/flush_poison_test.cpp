@@ -226,7 +226,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
   {
     // Another thread of the handle begins a batch while a commit is
     // failing: its put() passed before the failure was known. Its sync()
-    // is refused, and the refusal drops that batch and frees the writer.
+    // is refused, and the refusal drops that batch, though its caller
+    // keeps it open, and frees the writer.
     const std::string shared = dir + "/other-thread";
     auto cas = with_blob(shared);
     std::promise<void> told;
@@ -235,6 +236,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
     in_failed_msync = [&] {
       other = std::thread([&] {
         (void)cas->put("begun while a commit was failing");
+        cas->keep_batch();
         told.get_future().wait();
         refused = throws([&] { cas->sync(); });
       });
