@@ -4,6 +4,7 @@
   newScope,
   fetchFromGitHub,
   nixVersions,
+  runCommand,
   symlinkJoin,
 }:
 lib.makeScope newScope (
@@ -78,5 +79,18 @@ lib.makeScope newScope (
       };
 
     plugin-dispatcher = self.mkDispatcher [ ];
+
+    # tests/after_reset.sh in the build sandbox, under the default plugin's Nix
+    after-reset = runCommand "nix-tarmac-after-reset" { nativeBuildInputs = [ nixVersions.latest ]; } ''
+      export HOME=$TMPDIR
+      bash ${./tests/after_reset.sh} ${self.default}/lib/nix/plugins $TMPDIR/work
+      touch $out
+    '';
+
+    # a C API client of a tarmac store refuses answers from a replaced cache
+    c-api-after-reset = self.callPackage ./tests/c-api-after-reset.nix {
+      nix = nixVersions.latest;
+      plugin = self.default;
+    };
   }
 )

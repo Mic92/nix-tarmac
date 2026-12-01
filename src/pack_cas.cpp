@@ -1,6 +1,7 @@
 #include "pack_cas.hpp"
 
 #include <blake3.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <lmdb.h>
 #include <lz4.h>
@@ -278,14 +279,51 @@ auto open_file(const std::string &path, int flags) -> int {
   return ::open(path.c_str(), flags, kFileMode);
 }
 
+auto open_at(int dir_fd, const std::string &name, int flags) -> int {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat(2) is variadic
+  return ::openat(dir_fd, name.c_str(), flags, kFileMode);
+}
+
+// whether path still names the directory that dir_fd has open
+auto names_dir(const std::string &path, int dir_fd) -> bool {
+  struct stat named {};
+  if (stat(path.c_str(), &named) != 0) {
+    return false;
+  }
+  const auto is_named = [&named](int fd) {
+    struct stat held {};
+    return fstat(fd, &held) == 0 && held.st_dev == named.st_dev &&
+           held.st_ino == named.st_ino;
+  };
+  if (is_named(dir_fd)) {
+    return true;
+  }
+  // A difference is believed only if a descriptor of what the path names
+  // now shows none. Where a descriptor and its path never agree, every
+  // attempt would look replaced and open() would go round for ever.
+  const int now = open_file(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  const bool believed = now >= 0 && is_named(now);
+  if (now >= 0) {
+    close(now);
+  }
+  return !believed;
+}
+
 } // namespace
 
 struct PackCas::Impl {
   std::string dir;
+  // The directory open() opened; the packs are named
+  // through it. After a reset dir names another cache, whose writers this
+  // handle's flock does not exclude, while a removed directory has no names
+  // left to open or unlink.
+  int dir_fd = -1;
   MDB_env *env = nullptr;
   MDB_dbi blobs{};
   MDB_dbi meta{};
   int lock_fd = -1;
+  // the last thing lock_writer() did was fail to get the lock
+  mutable bool lock_denied = false;
 
   std::mutex map_mu;
   std::shared_ptr<Mapping> cur;
@@ -321,13 +359,20 @@ struct PackCas::Impl {
     if (lock_fd >= 0) {
       close(lock_fd);
     }
+    if (dir_fd >= 0) {
+      close(dir_fd);
+    }
     if (env != nullptr) {
       mdb_env_close(env);
     }
   }
 
+  [[nodiscard]] static auto pack_name(uint64_t gen) -> std::string {
+    return std::string(kPackPrefix) + std::to_string(gen);
+  }
+
   [[nodiscard]] auto pack_path(uint64_t gen) const -> std::string {
-    return dir + "/" + std::string(kPackPrefix) + std::to_string(gen);
+    return dir + "/" + pack_name(gen);
   }
 
   [[nodiscard]] auto read_gen(MDB_txn *txn) const -> uint64_t {
@@ -357,7 +402,7 @@ struct PackCas::Impl {
     auto mapping = std::make_shared<Mapping>();
     mapping->gen = gen;
     const int flags = O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0);
-    mapping->pack_fd = open_file(pack_path(gen), flags);
+    mapping->pack_fd = open_at(dir_fd, pack_name(gen), flags);
     if (mapping->pack_fd < 0) {
       if (!create && errno == ENOENT) {
         return nullptr;
@@ -406,10 +451,20 @@ struct PackCas::Impl {
   }
 
   void lock_writer() const {
+    (void)lock_writer([] { return false; });
+  }
+
+  // false, without the lock, once done() says there is no more need of it
+  template <typename Done> auto lock_writer(Done done) const -> bool {
     for (std::chrono::milliseconds waited{0};; waited += kLockPoll) {
-      if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
-        return;
+      lock_denied = false;
+      if (done()) {
+        return false;
       }
+      if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
+        return true;
+      }
+      lock_denied = true;
       if (errno != EWOULDBLOCK) {
         sys_err("flock");
       }
@@ -422,6 +477,13 @@ struct PackCas::Impl {
   }
 
   void unlock_writer() const { flock(lock_fd, LOCK_UN); }
+
+  void check_live() const {
+    if (!names_dir(dir, dir_fd)) {
+      throw ReplacedError("the cache at " + dir +
+                          " was reset after this process opened it");
+    }
+  }
 
   void begin_batch() {
     lock_writer();
@@ -438,6 +500,7 @@ struct PackCas::Impl {
         wtxn = nullptr;
       }
       unlock_writer();
+      check_live();
       throw;
     }
   }
@@ -453,6 +516,7 @@ struct PackCas::Impl {
     committed_end = end;
     mapping->size = end;
     unlock_writer();
+    check_live();
   }
 
   void abort_batch() {
@@ -500,6 +564,7 @@ struct PackCas::Impl {
         return true;
       }
     }
+    check_live();
     throw std::runtime_error("pack generation churn");
   }
 
@@ -525,11 +590,17 @@ struct PackCas::Impl {
     mdb_check(mdb_put(txn, meta, &key, &val, 0), "mdb_put format");
   }
 
-  // only safe with the writer lock
+  // only safe with the writer lock. Lists and unlinks through the
+  // descriptor, as the packs are opened: after a reset dir names another
+  // cache, whose live pack may have another number.
   void cleanup_orphans(uint64_t live_gen) const {
-    namespace fs = std::filesystem;
-    for (const auto &entry : fs::directory_iterator(dir)) {
-      const auto name = entry.path().filename().string();
+    DIR *entries =
+        fdopendir(open_at(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (entries == nullptr) {
+      return;
+    }
+    while (const dirent *entry = readdir(entries)) {
+      const std::string_view name = entry->d_name;
       if (!name.starts_with(kPackPrefix)) {
         continue;
       }
@@ -542,9 +613,10 @@ struct PackCas::Impl {
         continue;
       }
       if (gen != live_gen) {
-        unlink(entry.path().c_str());
+        unlinkat(dir_fd, entry->d_name, 0);
       }
     }
+    closedir(entries);
   }
 };
 
@@ -553,17 +625,34 @@ PackCas::PackCas(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 PackCas::~PackCas() = default;
 
 auto PackCas::open(const std::string &dir) -> std::unique_ptr<PackCas> {
-  try {
-    return open_once(dir);
-  } catch (const std::exception &) {
-    std::error_code err;
-    std::filesystem::remove_all(dir, err);
-    return open_once(dir);
+  for (bool reset = false;;) {
+    auto impl = std::make_unique<Impl>();
+    try {
+      open_once(dir, impl.get());
+    } catch (const std::exception &) {
+      // Another process's reset removed the directory this attempt had
+      // opened, so its pack was not found there. The path may name that
+      // process's new cache by now, and the failure says nothing about it:
+      // open again and remove nothing. While the descriptor is open, no new
+      // directory gets the old one's inode number.
+      if (impl->dir_fd >= 0 && !names_dir(dir, impl->dir_fd)) {
+        continue;
+      }
+      // A wait for the writer lock that failed says nothing about the cache
+      // either, which is the lock's holder's to write: remove nothing.
+      if (reset || impl->lock_denied) {
+        throw;
+      }
+      reset = true;
+      std::error_code err;
+      std::filesystem::remove_all(dir, err);
+      continue;
+    }
+    return std::unique_ptr<PackCas>(new PackCas(std::move(impl)));
   }
 }
 
-auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
-  auto impl = std::make_unique<Impl>();
+void PackCas::open_once(const std::string &dir, Impl *impl) {
   impl->dir = dir;
   std::filesystem::create_directories(dir);
   const std::string idx_dir = dir + "/index";
@@ -593,21 +682,30 @@ auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
   }
   mdb_check(mdb_txn_commit(txn), "txn_commit");
 
+  impl->dir_fd = open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (impl->dir_fd < 0) {
+    sys_err("open " + dir);
+  }
   const std::string lock = dir + "/lock";
   impl->lock_fd = open_file(lock, O_RDWR | O_CREAT | O_CLOEXEC);
   if (impl->lock_fd < 0) {
     sys_err("open " + lock);
   }
 
+  // A pack is created under the writer lock alone, here as in a batch and a
+  // compaction, so that no two handles on one lock file create one name at
+  // once. An open that does not get the lock waits for it, or for the pack
+  // that its holder creates.
   if (flock(impl->lock_fd, LOCK_EX | LOCK_NB) == 0) {
     impl->cleanup_orphans(gen);
-    impl->unlock_writer();
+  } else if (!impl->lock_writer(
+                 [&] { return impl->mapping_for(gen, false) != nullptr; })) {
+    return;
   }
   if (!impl->mapping_for(gen, true)) {
     throw std::runtime_error("cannot map pack");
   }
-
-  return std::unique_ptr<PackCas>(new PackCas(std::move(impl)));
+  impl->unlock_writer();
 }
 
 auto PackCas::put(std::string_view data) -> std::string {
@@ -705,6 +803,8 @@ void PackCas::sync() {
   }
 }
 
+void PackCas::check_live() const { impl_->check_live(); }
+
 auto PackCas::pack_size() -> uint64_t { return impl_->current()->file_size(); }
 
 void PackCas::compact(const std::function<bool(std::string_view)> &live) {
@@ -712,17 +812,18 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
   sync();
   impl.lock_writer();
   int new_fd = -1;
-  std::string new_path;
+  std::string new_name;
   try {
     WriteTxn txn(impl.env, nullptr);
     const uint64_t gen = impl.read_gen(txn.get());
     auto mapping = impl.mapping_for(gen, true);
     mapping->size = mapping->file_size();
 
-    new_path = impl.pack_path(gen + 1);
-    new_fd = open_file(new_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC);
+    new_name = Impl::pack_name(gen + 1);
+    new_fd =
+        open_at(impl.dir_fd, new_name, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC);
     if (new_fd < 0) {
-      sys_err("open " + new_path);
+      sys_err("open " + impl.pack_path(gen + 1));
     }
 
     MDB_cursor *cursor = nullptr;
@@ -771,16 +872,17 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
 
     close(new_fd);
     new_fd = -1;
-    unlink(impl.pack_path(gen).c_str());
+    unlinkat(impl.dir_fd, Impl::pack_name(gen).c_str(), 0);
     impl.mapping_for(gen + 1, true);
     impl.committed_end = impl.end = new_off;
     impl.unlock_writer();
   } catch (...) {
     if (new_fd >= 0) {
       close(new_fd);
-      unlink(new_path.c_str());
+      unlinkat(impl.dir_fd, new_name.c_str(), 0);
     }
     impl.unlock_writer();
+    impl.check_live();
     throw;
   }
 }
@@ -792,6 +894,9 @@ void PackCas::meta_put(std::string_view key, std::string_view val) {
   MDB_val mval = to_val(val);
   mdb_check(mdb_put(txn.get(), impl.meta, &mkey, &mval, 0), "mdb_put meta");
   txn.commit();
+  if (impl.batch_txn() == nullptr) {
+    impl.check_live();
+  }
 }
 
 auto PackCas::meta_get(std::string_view key, std::string &out) -> bool {
@@ -817,6 +922,9 @@ void PackCas::meta_del(std::string_view key) {
     mdb_check(res, "mdb_del meta");
   }
   txn.commit();
+  if (impl.batch_txn() == nullptr) {
+    impl.check_live();
+  }
 }
 
 void PackCas::meta_scan(
