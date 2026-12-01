@@ -12,9 +12,11 @@
 #ifdef __linux__
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 #endif
 
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -238,6 +240,67 @@ bool disagreeing_identities(const std::string &dir) {
   misreports = -1;
   return ended;
 }
+
+// how often the open under test has called flock(); -1: not counted, and
+// PackCas's waits between two calls are not cut short
+int lock_calls = -1;
+// so many of these calls, from open's try on, fail as if another process
+// held the writer lock
+int lock_busy = 0;
+// 1: that process's batch creates the pack at the second call; 2: a
+// directory takes the pack's name then
+int lock_plant = 0;
+// the first call at which lock_pack was there; 0: at none
+int pack_since = 0;
+std::string lock_pack;
+
+void count_lock(const std::string &dir, int busy, int plant) {
+  lock_pack = dir + "/pack.0";
+  lock_busy = busy;
+  lock_plant = plant;
+  pack_since = 0;
+  lock_calls = 0;
+}
+
+// A pack is created under the writer lock alone, by an open as by a batch:
+// no two handles on one lock file create one name at once. Whether an open
+// of dir called flock() this often, and first had its pack at the call since.
+bool lock_use(const std::string &dir, int busy, bool plant, int calls,
+              int since) {
+  count_lock(dir, busy, plant);
+  (void) PackCas::open(dir);
+  const bool as_asked = lock_calls == calls && pack_since == since;
+  lock_calls = -1;
+  return as_asked;
+}
+
+// An open that waits for the writer lock as long as PackCas waits for it
+// throws, and removes nothing: the cache is the lock's holder's to write.
+bool wait_removes_nothing(const std::string &dir) {
+  std::filesystem::create_directories(dir + "/keep");
+  count_lock(dir, 1 << 30, 0);
+  const bool threw = open_fails(dir);
+  lock_calls = -1;
+  return threw && std::filesystem::exists(dir + "/keep");
+}
+
+// A failure that is not the wait's is answered as without the wait: the
+// pack's name is taken by a directory once a try for the lock has failed,
+// and the open removes the cache and returns a new one. Under #54's rule it
+// throws an error that begins with "cache ".
+bool wait_keeps_reset(const std::string &dir, int busy) {
+  std::filesystem::create_directories(dir + "/keep");
+  count_lock(dir, busy, 2);
+  bool as_before = false;
+  try {
+    (void) PackCas::open(dir);
+    as_before = !std::filesystem::exists(dir + "/keep");
+  } catch (const std::exception &err) {
+    as_before = std::string_view(err.what()).starts_with("cache ");
+  }
+  lock_calls = -1;
+  return as_before;
+}
 #endif
 
 } // namespace
@@ -265,9 +328,33 @@ extern "C" __attribute__((visibility("default"))) int flock(int fd, int op) {
     overlap = nullptr;
     assert(replace(dir, 0));
   }
+  if (lock_calls >= 0) {
+    lock_calls++;
+    if (pack_since == 0 && std::filesystem::exists(lock_pack)) {
+      pack_since = lock_calls;
+    }
+    if (lock_plant == 1 && lock_calls == 2) {
+      close(open(lock_pack.c_str(), O_WRONLY | O_CREAT, 0600));
+    }
+    if (lock_plant == 2 && lock_calls == 2) {
+      mkdir(lock_pack.c_str(), 0700);
+    }
+    if (lock_calls <= lock_busy) {
+      errno = EWOULDBLOCK;
+      return -1;
+    }
+  }
   return static_cast<int>(syscall(SYS_flock, fd, op));
 }
 } // namespace interposed
+
+// interposes the sleep between two of PackCas's tries for the writer lock,
+// so that a counted open reaches the end of that wait at once
+extern "C" __attribute__((visibility("default"))) int
+nanosleep(const struct timespec *req, struct timespec *rem) {
+  return lock_calls >= 0 ? 0
+                         : static_cast<int>(syscall(SYS_nanosleep, req, rem));
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -289,6 +376,20 @@ int main(int argc, char **argv) {
   assert(overlapped_open(dir + "/open", false));
   assert(overlapped_open(dir + "/compacted", true));
   assert(disagreeing_identities(dir + "/identities"));
+  // an open that did not get the lock takes it, creates the pack, and
+  // gives the lock back
+  assert(lock_use(dir + "/creator", 1, false, 3, 3));
+  // it does not wait for the lock where the pack is there
+  assert(lock_use(dir + "/creator", 1, false, 1, 1));
+  // an open that got the lock gives it back once the pack is there
+  assert(lock_use(dir + "/winner", 0, false, 2, 2));
+  // a wait for the lock ends when its holder has created the pack
+  assert(lock_use(dir + "/waiter", 3, true, 2, 0));
+  assert(wait_removes_nothing(dir + "/held"));
+  assert(wait_keeps_reset(dir + "/other", 2));
+  // one call fails, and the directory takes the pack's name at the second,
+  // which gets the lock: the create fails after the wait got the lock
+  assert(wait_keeps_reset(dir + "/got", 1));
 #endif
   printf("reset ok\n");
   return 0;
