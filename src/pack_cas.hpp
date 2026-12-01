@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 auto blake3_hash(std::string_view data) -> std::string;
 
@@ -43,8 +45,12 @@ public:
 
   // separate dbi; writes join an open batch
   void meta_put(std::string_view key, std::string_view val);
+  // one write txn for all records: outside a batch, each txn is a flush
+  void
+  meta_put(const std::vector<std::pair<std::string, std::string>> &records);
   [[nodiscard]] auto meta_get(std::string_view key, std::string &out) -> bool;
   void meta_del(std::string_view key);
+  void meta_del(const std::vector<std::string> &keys);
   void meta_scan(
       std::string_view prefix,
       const std::function<bool(std::string_view, std::string_view)> &callback);
