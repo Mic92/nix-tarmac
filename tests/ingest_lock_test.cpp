@@ -56,6 +56,27 @@ ftruncate(int fd, off_t len) noexcept {
   }
   return static_cast<int>(syscall(SYS_ftruncate, fd, len));
 }
+// the boot marker's rename into place, or its removal, fails
+static bool fail_mark = false;
+static bool fail_unmark = false;
+extern "C" __attribute__((visibility("default"))) int
+renameat(int old_fd, const char *old_path, int new_fd,
+         const char *new_path) noexcept {
+  if (fail_mark && std::strcmp(new_path, "unsynced") == 0) {
+    errno = EIO;
+    return -1;
+  }
+  return static_cast<int>(
+      syscall(SYS_renameat2, old_fd, old_path, new_fd, new_path, 0));
+}
+extern "C" __attribute__((visibility("default"))) int
+unlinkat(int fd, const char *path, int flags) noexcept {
+  if (fail_unmark && std::strcmp(path, "unsynced") == 0) {
+    errno = EIO;
+    return -1;
+  }
+  return static_cast<int>(syscall(SYS_unlinkat, fd, path, flags));
+}
 #endif
 
 namespace {
@@ -326,6 +347,68 @@ void failed_flush_keeps_callers_batch(const std::string &dir,
   check(writer_free(dir), "the writer lock kept after a failed fdatasync pack "
                           "in a batch another thread's ingest met");
 }
+
+// a commit() whose boot marker is not written drops its batch, as a
+// failed pack flush does; a sync() whose marker is not removed has
+// committed its batch. The writer is free after both.
+void failed_marker_frees_writer(const std::string &dir) {
+  check(access("/proc/sys/kernel/random/boot_id", R_OK) == 0,
+        "procfs names no boot, so commit() writes no marker");
+  auto cas = PackCas::open(dir);
+  const std::string dropped = "before a failed mark";
+  (void)cas->put(dropped);
+  fail_mark = true;
+  std::string error;
+  try {
+    cas->commit();
+  } catch (const std::exception &err) {
+    error = err.what();
+  }
+  fail_mark = false;
+  check(error.starts_with("mark "), "no failed mark: " + error);
+  check(writer_free(dir), "the writer lock kept after a failed mark");
+  check(!cas->has(blake3_hash(dropped)),
+        "the blob written before a failed mark is still in the cache");
+  const std::string kept = "before a failed unmark";
+  (void)cas->put(kept);
+  cas->commit();
+  fail_unmark = true;
+  error.clear();
+  try {
+    cas->sync();
+  } catch (const std::exception &err) {
+    error = err.what();
+  }
+  fail_unmark = false;
+  check(error.starts_with("unmark "), "no failed unmark: " + error);
+  check(writer_free(dir), "the writer lock kept after a failed unmark");
+  check(reads_back(*cas, kept),
+        "the blob committed before a failed unmark does not read back");
+}
+
+// a commit() of a batch that its caller had open before a failed ingest,
+// whose marker is not written: the batch stays open and stays the
+// caller's, whose sync() commits it
+void failed_mark_keeps_callers_batch(const std::string &dir,
+                                     const std::string &tar) {
+  TreeStore store(PackCas::open(dir));
+  const std::string blob = "written by the caller before a failed mark";
+  (void)store.putBlob(blob);
+  check(ingest_fails(store, tar), "ingested inside the caller's batch");
+  fail_mark = true;
+  std::string error;
+  try {
+    store.commit();
+  } catch (const std::exception &err) {
+    error = err.what();
+  }
+  fail_mark = false;
+  check(error.starts_with("mark "), "no failed mark: " + error);
+  check(!writer_free(dir), "a failed mark gave up its caller's batch");
+  store.sync();
+  check(reads_back(store.cas(), blob),
+        "a failed mark dropped the blob its caller wrote");
+}
 #endif
 
 } // namespace
@@ -352,6 +435,9 @@ int main() {
 #ifdef __linux__
   failed_commit_frees_writer(base + "/commit");
   failed_flush_keeps_callers_batch(base + "/callers-flush", whole);
+  failed_marker_frees_writer(base + "/marker");
+  failed_mark_keeps_callers_batch(base + "/callers-mark",
+                                  whole.substr(0, whole.size() - 100000));
 #endif
 
   puts("ingest lock test ok");

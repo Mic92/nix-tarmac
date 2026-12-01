@@ -538,12 +538,21 @@ struct PackCas::Impl {
   // waits for no disk, after a marker that names the boot.
   // On a failure the flock is released, and the batch is discarded
   // unless its index commit was already done (a failed flush). Only a
-  // failed pack flush of an ingest's caller's batch ends nothing.
+  // failed pack flush or marker of an ingest's caller's batch ends
+  // nothing.
   void commit_batch(bool durable) {
     auto mapping = current();
     durable = durable || boot.empty();
     if (!durable) {
-      mark_unsynced();
+      // a marker not written ends the batch as a failed pack flush does
+      try {
+        mark_unsynced();
+      } catch (...) {
+        if (!callers_batch) {
+          abort_batch();
+        }
+        throw;
+      }
     } else if (data_sync(mapping->pack_fd) < 0) {
       const int err = errno;
       if (!callers_batch) {
@@ -565,13 +574,18 @@ struct PackCas::Impl {
     committed_end = end;
     mapping->size = end;
     const int synced = durable ? mdb_env_sync(env, 1) : 0;
-    if (durable && synced == 0 &&
+    // the batch is committed: a marker not removed frees the writer first
+    const bool unmark_failed =
+        durable && synced == 0 &&
         (unlinkat(dir_fd, kMarker, 0) == 0 ? fsync(dir_fd) < 0
-                                           : errno != ENOENT)) {
-      sys_err("unmark " + dir);
-    }
+                                           : errno != ENOENT);
+    const int err = errno;
     unlock_writer();
     mdb_check(synced, "env_sync");
+    if (unmark_failed) {
+      errno = err;
+      sys_err("unmark " + dir);
+    }
   }
 
   // the marker that names this boot, written whole by a rename and on disk
