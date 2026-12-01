@@ -351,8 +351,6 @@ struct PackCas::Impl {
   MDB_dbi meta{};
   int lock_fd = -1;
   std::string boot = boot_id();
-  // this handle's last commit was one without a sync
-  bool unsynced = false;
   // the last thing lock_writer() did was fail to get the lock
   mutable bool lock_denied = false;
 
@@ -384,17 +382,6 @@ struct PackCas::Impl {
   ~Impl() {
     if (wtxn != nullptr) {
       abort_batch();
-    }
-    // what this handle committed without a sync is on disk once it closes
-    if (unsynced) {
-      try {
-        begin_batch();
-        commit_batch(true);
-      } catch (...) {
-        if (wtxn != nullptr) {
-          abort_batch();
-        }
-      }
     }
     retired.clear();
     cur.reset();
@@ -566,7 +553,6 @@ struct PackCas::Impl {
         sys_err("unmark " + dir);
       }
     }
-    unsynced = !durable;
     committed_end = end;
     mapping->size = end;
     unlock_writer();
@@ -593,6 +579,12 @@ struct PackCas::Impl {
         fsync(dir_fd) < 0) {
       sys_err("mark " + dir);
     }
+  }
+
+  // the directory's marker names this boot; one of another boot is open()'s
+  [[nodiscard]] auto marked() const -> bool {
+    const int fd = open_at(dir_fd, kMarker, O_RDONLY | O_CLOEXEC);
+    return fd >= 0 && read_line(fd) == boot;
   }
 
   void abort_batch() {
@@ -697,7 +689,17 @@ struct PackCas::Impl {
 
 PackCas::PackCas(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
-PackCas::~PackCas() = default;
+// A batch left open is dropped; what this handle, or a killed writer of
+// this boot, committed without a sync is on disk once it closes.
+PackCas::~PackCas() {
+  if (impl_->wtxn != nullptr) {
+    impl_->abort_batch();
+  }
+  try {
+    sync();
+  } catch (...) { // NOLINT(bugprone-empty-catch)
+  }
+}
 
 auto PackCas::open(const std::string &dir) -> std::unique_ptr<PackCas> {
   for (bool reset = false;;) {
@@ -931,9 +933,13 @@ auto PackCas::has(std::string_view hash) -> bool {
 }
 
 void PackCas::sync() {
-  if (impl_->wtxn != nullptr) {
-    impl_->commit_batch(true);
+  if (impl_->wtxn == nullptr) {
+    if (!impl_->marked()) {
+      return;
+    }
+    impl_->begin_batch();
   }
+  impl_->commit_batch(true);
 }
 
 void PackCas::commit() {

@@ -20,6 +20,7 @@
 
 #include <cassert>
 #include <cerrno>
+#include <csignal>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -77,8 +78,8 @@ auto fetch(const std::string &dir) -> std::string {
   return ingest_archive(store, in).root;
 }
 
-// a process that commits each item without a sync and ends without
-// closing the cache, as a killed one would
+// a process that commits each item without a sync and is killed before it
+// closes the cache
 void commit_unclosed(const std::string &dir,
                      std::initializer_list<const char *> items) {
   const pid_t pid = fork();
@@ -90,11 +91,11 @@ void commit_unclosed(const std::string &dir,
       (void)cas->put(item);
       cas->commit();
     }
-    _exit(0);
+    raise(SIGKILL);
   }
   int st = 0;
-  assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
-         WEXITSTATUS(st) == 0);
+  assert(waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) &&
+         WTERMSIG(st) == SIGKILL);
 }
 
 // The marker names this boot and is there before the first commit without
@@ -213,6 +214,59 @@ void unknown_boot(const std::string &dir) {
   hide_boot = false;
 }
 
+// The marker is removed, after a flush of pack and index, by a writer's
+// close, by the close of a store that only read after a killed writer, or by
+// its sync(); what the killed writer committed reads back, a batch left open
+// at the close does not. A marker of another boot is left to open().
+void killed_writer(const std::string &dir) {
+  const std::string marker = dir + "/unsynced";
+  {
+    auto cas = PackCas::open(dir);
+    (void)cas->put("e");
+    cas->commit();
+    assert(line_of(marker) == line_of(kBootId));
+    calls.clear();
+    logging = true;
+  }
+  logging = false;
+  assert(!std::filesystem::exists(marker));
+  assert(calls.starts_with("sm") && calls.ends_with("ud"));
+  commit_unclosed(dir, {"f", "g"});
+  assert(line_of(marker) == line_of(kBootId));
+  {
+    const TreeStore store(PackCas::open(dir));
+    calls.clear();
+    logging = true;
+  }
+  logging = false;
+  assert(!std::filesystem::exists(marker));
+  assert(calls.starts_with("sm") && calls.ends_with("ud"));
+  {
+    auto cas = PackCas::open(dir);
+    std::string out;
+    assert(cas->get(blake3_hash("f"), out) && out == "f");
+    assert(cas->get(blake3_hash("g"), out) && out == "g");
+  }
+  commit_unclosed(dir, {"h"});
+  {
+    TreeStore store(PackCas::open(dir));
+    (void)store.putBlob("dropped");
+  }
+  assert(!std::filesystem::exists(marker));
+  assert(!PackCas::open(dir)->has(blake3_hash("dropped")));
+  commit_unclosed(dir, {"i"});
+  {
+    auto cas = PackCas::open(dir);
+    cas->sync();
+    assert(!std::filesystem::exists(marker));
+  }
+  {
+    const TreeStore store(PackCas::open(dir));
+    std::ofstream(marker) << "another boot";
+  }
+  assert(line_of(marker) == "another boot");
+}
+
 } // namespace
 
 #ifdef __linux__
@@ -285,6 +339,7 @@ int main(int argc, char **argv) {
   after_fetch(dir + "/after-fetch");
   other_boot(dir + "/other");
   unknown_boot(dir + "/unknown-boot");
+  killed_writer(dir + "/killed-writer");
 #endif
   printf("marker ok\n");
   return 0;
