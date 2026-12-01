@@ -78,5 +78,11 @@ lib.makeScope newScope (
       };
 
     plugin-dispatcher = self.mkDispatcher [ ];
+
+    # a tree read through the plugin's accessor is the builtin fetcher's
+    fetch-tree = self.callPackage ./fetch-tree.nix {
+      nix = nixVersions.latest;
+      plugin = self.default;
+    };
   }
 )
