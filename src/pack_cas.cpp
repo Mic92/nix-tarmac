@@ -579,6 +579,17 @@ auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
   mdb_check(mdb_env_open(impl->env, idx_dir.c_str(),
                          MDB_NOMETASYNC | MDB_WRITEMAP | MDB_NOTLS, kFileMode),
             "env_open");
+  // LMDB opens its other fds with O_CLOEXEC but leaves it off the data
+  // file's, for a caller to close after fork() (lmdb.h, mdb_env_get_fd):
+  // without it each program the process execs holds data.mdb open
+  mdb_filehandle_t data_fd = -1;
+  mdb_check(mdb_env_get_fd(impl->env, &data_fd), "env_get_fd");
+  // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): fcntl(2) is variadic
+  if (const int fd_flags = fcntl(data_fd, F_GETFD);
+      fd_flags < 0 || fcntl(data_fd, F_SETFD, fd_flags | FD_CLOEXEC) < 0) {
+    sys_err("set close-on-exec on " + idx_dir + "/data.mdb");
+  }
+  // NOLINTEND(cppcoreguidelines-pro-type-vararg)
   MDB_txn *txn = nullptr;
   mdb_check(mdb_txn_begin(impl->env, nullptr, 0, &txn), "txn_begin");
   uint64_t gen = 0;
