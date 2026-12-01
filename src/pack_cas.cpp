@@ -707,13 +707,18 @@ void PackCas::sync() {
 
 auto PackCas::pack_size() -> uint64_t { return impl_->current()->file_size(); }
 
-void PackCas::compact(const std::function<bool(std::string_view)> &live) {
+void PackCas::compact(const std::function<bool(std::string_view)> &live,
+                      const std::function<bool()> &mark) {
   auto &impl = *impl_;
   sync();
   impl.lock_writer();
   int new_fd = -1;
   std::string new_path;
   try {
+    if (mark && !mark()) {
+      impl.unlock_writer();
+      return;
+    }
     WriteTxn txn(impl.env, nullptr);
     const uint64_t gen = impl.read_gen(txn.get());
     auto mapping = impl.mapping_for(gen, true);

@@ -12,6 +12,27 @@
 #include <string>
 #include <vector>
 
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <memory>
+
+// runs once, before the next non-blocking flock: a writer's wait for the
+// writer lock
+static void (*before_nb_flock)() = nullptr;
+extern "C" __attribute__((visibility("default"))) int flock(int fd, int op) {
+  if (auto *hook = before_nb_flock; hook != nullptr && (op & LOCK_NB) != 0) {
+    before_nb_flock = nullptr;
+    hook();
+  }
+  return static_cast<int>(syscall(SYS_flock, fd, op));
+}
+#endif
+
 namespace {
 
 // ~100 KB tarball with content unique to `id`
@@ -63,6 +84,112 @@ IngestResult ingest(TreeStore &store, unsigned id) {
   assert(archive_read_open_memory(a, tar.data(), tar.size()) == ARCHIVE_OK);
   return ingest_archive(store, a);
 }
+
+#ifdef __linux__
+// a TreeStore whose GC pass is always due, with a TTL of an hour
+auto gc_store(const std::string &dir) -> std::unique_ptr<TreeStore> {
+  return std::make_unique<TreeStore>(PackCas::open(dir), std::chrono::hours(1),
+                                     std::chrono::nanoseconds(0),
+                                     std::chrono::nanoseconds(0));
+}
+// roots `data` as a blob root two hours old, past that TTL
+auto expired_root(TreeStore &store, const std::string &data) -> std::string {
+  const std::string hash = store.putBlob(data);
+  store.registerRoot(hash, false);
+  store.sync();
+  store.cas().meta_put("B" + hash, old_stamp());
+  return hash;
+}
+// whether another open file description gets the writer flock at once
+auto writer_free(const std::string &dir) -> bool {
+  const int fd = open((dir + "/lock").c_str(), O_RDWR | O_CLOEXEC);
+  assert(fd >= 0);
+  const bool got = flock(fd, LOCK_EX | LOCK_NB) == 0;
+  close(fd);
+  return got;
+}
+// runs `write` in a child process and waits for it to succeed
+std::string gc_race_dir;
+void in_child(void (*write)()) {
+  const pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    write();
+    _exit(0);
+  }
+  int st;
+  assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+         WEXITSTATUS(st) == 0);
+}
+
+// maybeGc(): another process's ingest commits a blob and its root after
+// the pass has begun, just before the pass takes the writer lock. The
+// keep-set is decided under that lock, so the sweep keeps both
+const std::string kRacingBlob = "rooted while a GC pass runs";
+void gc_keeps_racing_root(const std::string &dir) {
+  auto owned = gc_store(dir);
+  TreeStore &store = *owned;
+  // a root past its TTL, so the pass sweeps
+  const std::string expired = expired_root(store, "expired root");
+  gc_race_dir = dir;
+  before_nb_flock = [] {
+    in_child([] {
+      TreeStore other(PackCas::open(gc_race_dir));
+      other.registerRoot(other.putBlob(kRacingBlob), false);
+      other.sync();
+    });
+  };
+  store.maybeGc();
+  assert(before_nb_flock == nullptr);
+  assert(!store.cas().has(expired));
+  std::string out;
+  assert(store.cas().get(blake3_hash(kRacingBlob), out) && out == kRacingBlob);
+  printf("gc keeps a racing root ok\n");
+}
+
+// a due pass that finds no root expired takes no writer lock: it waits
+// for no writer and commits nothing
+bool gc_took_lock = false;
+void gc_idle_pass_takes_no_lock(const std::string &dir) {
+  auto store = gc_store(dir);
+  store->registerRoot(store->putBlob("a fresh root"), false);
+  store->sync();
+  before_nb_flock = [] { gc_took_lock = true; };
+  store->maybeGc();
+  assert(!gc_took_lock);
+  before_nb_flock = nullptr;
+  printf("gc idle pass takes no lock ok\n");
+}
+
+// a pass finds a root expired, but before it holds the writer lock
+// another process ingests that root again: the pass then expires and
+// sweeps nothing, keeps the root, and leaves the writer lock free for the
+// next writer
+const std::string kRefreshed = "a root ingested again";
+void gc_refreshed_root(const std::string &dir) {
+  auto store = gc_store(dir);
+  const std::string hash = expired_root(*store, kRefreshed);
+  gc_race_dir = dir;
+  before_nb_flock = [] {
+    in_child([] {
+      TreeStore other(PackCas::open(gc_race_dir));
+      other.registerRoot(other.putBlob(kRefreshed), false);
+      other.sync();
+    });
+  };
+  store->maybeGc();
+  assert(before_nb_flock == nullptr);
+  std::string out;
+  assert(store->cas().get(hash, out) && out == kRefreshed);
+  assert(writer_free(dir));
+  in_child([] {
+    auto other = PackCas::open(gc_race_dir);
+    (void)other->put("written after a pass that expired nothing");
+    other->sync();
+  });
+  printf("gc refreshed root ok\n");
+}
+#endif
 
 } // namespace
 
@@ -132,6 +259,12 @@ int main(int argc, char **argv) {
     uint64_t size2;
     assert(nar_sha256(reopened, first.root, size2) == nar0);
   }
+
+#ifdef __linux__
+  gc_keeps_racing_root(dir + "/gc-race-test");
+  gc_idle_pass_takes_no_lock(dir + "/gc-idle-test");
+  gc_refreshed_root(dir + "/gc-refresh-test");
+#endif
 
   printf("gc test ok\n");
   return 0;

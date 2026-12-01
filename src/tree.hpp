@@ -78,7 +78,9 @@ public:
 private:
   void mark_live(const std::string &root,
                  std::unordered_set<std::string> &live);
-  auto expire_roots(std::string_view prefix, uint64_t now) -> size_t;
+  // the roots past their TTL, which `remove` deletes
+  auto expire_roots(std::string_view prefix, uint64_t now, bool remove = true)
+      -> size_t;
   void flush_touches();
 
   std::unique_ptr<PackCas> cas_;
