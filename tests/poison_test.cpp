@@ -104,7 +104,8 @@ void open_resets(const std::string &dir) {
     auto cas = PackCas::open(dir);
     (void)cas->put("kept until the mark");
     cas->sync();
-    check(cas->poison() == 0, "poison() reported a failure for a mark it made");
+    check(cas->poison("test") == 0,
+          "poison() reported a failure for a mark it made");
     check(std::filesystem::exists(dir + "/poison"), "poison() left no mark");
   }
   auto cas = PackCas::open(dir);
@@ -120,9 +121,9 @@ void open_resets(const std::string &dir) {
 // the handle of the removed cache then marks again
 void stale_mark(const std::string &dir) {
   auto stale = PackCas::open(dir);
-  (void)stale->poison();
+  (void)stale->poison("test");
   check(fresh_reads(dir, "fresh", "fresh"), "no blob in the new cache");
-  (void)stale->poison();
+  (void)stale->poison("test");
   check(!std::filesystem::exists(dir + "/poison"),
         "a handle of the removed cache marked the new cache");
   check(fresh_reads(dir, "fresh", ""),
@@ -133,7 +134,7 @@ void stale_mark(const std::string &dir) {
 void mark_flushed(const std::string &dir) {
   auto cas = PackCas::open(dir);
   flushed.clear();
-  (void)cas->poison();
+  (void)cas->poison("test");
   struct stat mark {};
   struct stat cache {};
   check(stat((dir + "/poison").c_str(), &mark) == 0 &&
@@ -149,15 +150,15 @@ void mark_flushed(const std::string &dir) {
 void mark_fails(const std::string &dir) {
   auto cas = PackCas::open(dir);
   fail_mark = EACCES;
-  check(cas->poison() == EACCES && fail_mark == 0,
+  check(cas->poison("test") == EACCES && fail_mark == 0,
         "a failed creation of the mark was not returned");
   fail_flush = 1;
-  check(cas->poison() == EIO,
+  check(cas->poison("test") == EIO,
         "a failed flush of the mark's file was not returned");
   check(std::filesystem::exists(dir + "/poison"),
         "no mark is there after a failed flush of the mark's file");
   fail_flush = 2;
-  check(cas->poison() == EIO,
+  check(cas->poison("test") == EIO,
         "a failed flush of the mark's directory was not returned");
 }
 #endif

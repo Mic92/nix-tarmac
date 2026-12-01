@@ -9,6 +9,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
+#include <syslog.h>
 #include <unistd.h>
 
 #include <array>
@@ -65,6 +67,8 @@ constexpr auto kLockPoll = std::chrono::milliseconds(50);
 // a compaction can retire a generation between index lookup and mapping
 constexpr int kMaxGenerationRetries = 8;
 constexpr size_t kMinCompressSize = 64;
+// the most of a poison's reason a reset reads and reports; not measured
+constexpr size_t kPoisonReasonMax = 4096;
 constexpr std::string_view kPackPrefix = "pack.";
 // mismatch wipes the cache; bump when IndexEntry or the pack encoding changes
 constexpr std::string_view kFormat = "2";
@@ -550,8 +554,8 @@ struct PackCas::Impl {
   void check_flush(int res, const char *what) {
     if (res > 0) {
       flush_failed = true;
-      if (const int err = poison(); err != 0) {
-        std::string both = std::string(what) + ": " + mdb_strerror(res);
+      std::string both = std::string(what) + ": " + mdb_strerror(res);
+      if (const int err = poison(both); err != 0) {
         both += "; the mark for a reset was not created and flushed: ";
         both += strerror(err);
         throw std::runtime_error(both);
@@ -673,20 +677,39 @@ struct PackCas::Impl {
     closedir(entries);
   }
 
-  // The file's name is the mark and nothing reads its bytes. It is created
-  // through the descriptor, so a handle of a cache that a reset removed
-  // cannot mark the new one, and the file and then the directory are
-  // flushed, as fsync(2) asks for a new name. Returns 0, or the errno of
-  // one of the three calls that failed.
-  [[nodiscard]] auto poison() const noexcept -> int {
+  // The file's name is the mark. Each call writes `why` and a newline at
+  // its start in one write, so its first line is the last call's reason,
+  // which the reset reports. It is created through the descriptor, so a
+  // handle of a cache that a reset removed cannot mark the new one, and
+  // the file and then the directory are flushed, as fsync(2) asks for a
+  // new name. Returns 0, or the errno of one of the four calls that
+  // failed, which also goes to the system log unless it is a removed
+  // cache's ENOENT.
+  [[nodiscard]] auto poison(std::string_view why) const noexcept -> int {
+    const auto said = [this](int err) {
+      if (err != 0) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): it is variadic
+        syslog(LOG_WARNING, "nix-tarmac: poisoning the cache %s failed: %s",
+               dir.c_str(), strerror(err));
+      }
+      return err;
+    };
     const int fd = open_at(dir_fd, "poison", O_WRONLY | O_CREAT | O_CLOEXEC);
     if (fd < 0) {
-      return errno;
+      // ENOENT: a reset removed this handle's cache, and nothing is left
+      // to mark
+      return errno == ENOENT ? ENOENT : said(errno);
     }
-    const int file = fsync(fd) < 0 ? errno : 0;
+    char newline = '\n';
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): writev reads it
+    const std::array<iovec, 2> line{{{const_cast<char *>(why.data()),
+                                      why.size()},
+                                     {&newline, 1}}};
+    const int wrote = writev(fd, line.data(), line.size()) < 0 ? errno : 0;
+    const int file = fsync(fd) < 0 ? errno : wrote;
     close(fd);
     const int name = fsync(dir_fd) < 0 ? errno : 0;
-    return file != 0 ? file : name;
+    return said(file != 0 ? file : name);
   }
 };
 
@@ -737,6 +760,12 @@ auto PackCas::open(const std::string &dir) -> std::unique_ptr<PackCas> {
       } catch (const std::system_error &) {
       }
       reset = true;
+      // the cache is lost: say why, on stderr and in the system log
+      const std::string line =
+          "nix-tarmac: resetting the cache " + dir + ": " + failure.what();
+      std::fputs((line + "\n").c_str(), stderr);
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): it is variadic
+      syslog(LOG_WARNING, "%s", line.c_str());
       const std::string aside = dir + ".reset";
       std::error_code err;
       std::filesystem::remove_all(aside, err);
@@ -765,7 +794,17 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
     sys_err("open " + dir);
   }
   if (faccessat(impl->dir_fd, "poison", F_OK, 0) == 0) {
-    throw CorruptError("the cache is marked for a reset");
+    std::string why;
+    if (const int fd = open_at(impl->dir_fd, "poison", O_RDONLY | O_CLOEXEC);
+        fd >= 0) {
+      why.resize(kPoisonReasonMax);
+      const ssize_t got = read(fd, why.data(), why.size());
+      why.resize(got > 0 ? static_cast<size_t>(got) : 0);
+      close(fd);
+    }
+    why = why.substr(0, why.find('\n'));
+    throw CorruptError("the cache is marked for a reset" +
+                       (why.empty() ? "" : ": " + why));
   }
   const std::string idx_dir = dir + "/index";
   if (mkdir(idx_dir.c_str(), kDirMode) < 0 && errno != EEXIST) {
@@ -933,7 +972,9 @@ auto PackCas::in_batch() const -> bool { return impl_->batch_txn() != nullptr; }
 
 void PackCas::keep_batch() { impl_->callers_batch = true; }
 
-auto PackCas::poison() noexcept -> int { return impl_->poison(); }
+auto PackCas::poison(std::string_view why) noexcept -> int {
+  return impl_->poison(why);
+}
 
 auto PackCas::pack_size() -> uint64_t { return impl_->current()->file_size(); }
 

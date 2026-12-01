@@ -24,6 +24,7 @@
 
 #include <cerrno>
 #include <cstdarg>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <thread>
@@ -139,6 +140,11 @@ void resets(std::unique_ptr<PackCas> cas, const std::string &dir,
   cas.reset();
   check(access((dir + "/poison").c_str(), F_OK) == 0,
         "the cache was not marked after a failed " + what);
+  std::string why;
+  std::getline(std::ifstream(dir + "/poison"), why);
+  check(why == "txn_commit: Input/output error" ||
+            why == "env_sync: Input/output error",
+        "the mark does not say which flush failed: " + why);
   cas = PackCas::open(dir);
   check(!cas->has(blake3_hash(kKept)),
         "the next open kept the cache after a failed " + what);

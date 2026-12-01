@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -40,8 +41,8 @@ struct Ctx {
     return PackCas::open(dir);
   }
 
-  void poison() {
-    if (const int err = store.cas().poison(); err != 0) {
+  void poison(std::string_view why) {
+    if (const int err = store.cas().poison(why); err != 0) {
       nix::warn("nix-tarmac: the cache's mark for a reset was not created "
                 "and flushed: %s",
                 std::strerror(err));
