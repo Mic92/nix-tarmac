@@ -29,6 +29,19 @@ mdb_dbi_open(MDB_txn *txn, const char *name, unsigned flags, MDB_dbi *dbi) {
   }
   return real(txn, name, flags, dbi);
 }
+
+// the next realpath of this path first moves it aside, as a reset does
+static std::string realpath_moves;
+extern "C" __attribute__((visibility("default"))) char *
+realpath(const char *path, char *resolved) noexcept {
+  static const auto real =
+      reinterpret_cast<decltype(&realpath)>(dlsym(RTLD_NEXT, "realpath"));
+  if (!realpath_moves.empty() && realpath_moves == path) {
+    std::filesystem::rename(path, realpath_moves + ".reset");
+    realpath_moves.clear();
+  }
+  return real(path, resolved);
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -214,6 +227,17 @@ int main(int argc, char **argv) {
     printf("failed open keeps the cache ok\n");
   }
 
+  // whether an open of spelled fails with an error naming it as spelled
+  const auto fails_naming = [](const std::string &spelled) {
+    try {
+      (void) PackCas::open(spelled);
+    } catch (std::exception &err) {
+      return std::string(err.what()).find("cache " + spelled + ":") !=
+             std::string::npos;
+    }
+    return false;
+  };
+
 #ifdef __linux__
   // LMDB's corruption and version codes reset the cache, others do not
   {
@@ -239,6 +263,62 @@ int main(int argc, char **argv) {
     }
     printf("lmdb codes ok\n");
   }
+
+  // a cache opened through a symlink to its directory: a reset replaces
+  // the directory the symlink names, which every spelling then reaches
+  {
+    namespace fs = std::filesystem;
+    const std::string real = dir + "/real";
+    const std::string alias = dir + "/alias";
+    fs::create_directories(real);
+    fs::create_directory_symlink(real, alias);
+    std::string h;
+    {
+      auto cas = PackCas::open(alias);
+      h = cas->put("kept");
+      cas->sync();
+    }
+    dbi_open_result = MDB_CORRUPTED;
+    (void) PackCas::open(alias);
+    assert(fs::is_symlink(alias));
+    for (const std::string &spelling : {real, real + "/.", alias, alias + "/"})
+      assert(!PackCas::open(spelling)->has(h));
+    dbi_open_result = MDB_READERS_FULL;
+    assert(fails_naming(alias));
+    printf("symlinked dir reset ok\n");
+  }
+
+  // a reset takes the name between open's create_directories and its
+  // resolve: the open makes a cache at the path
+  {
+    const std::string moved = dir + "/moved";
+    realpath_moves = moved;
+    bool opened = false;
+    try {
+      opened = PackCas::open(moved) != nullptr;
+    } catch (const std::exception &) {
+    }
+    assert(realpath_moves.empty() && opened);
+    printf("moved before resolve ok\n");
+  }
 #endif
+
+  // open() names the directory the kernel resolves: through a symlink,
+  // link/../c is the symlink target's sibling, not dir/c
+  {
+    namespace fs = std::filesystem;
+    const std::string base = dir + "/dotdot";
+    fs::create_directories(base + "/sub/real");
+    fs::create_directory_symlink(base + "/sub/real", base + "/link");
+    (void) PackCas::open(base + "/link/../c/");
+    assert(fs::exists(base + "/sub/c/lock"));
+    assert(!fs::exists(base + "/c"));
+    printf("dotdot through symlink ok\n");
+  }
+
+  // a path that cannot be a directory: the open fails as any other
+  close(open((dir + "/file").c_str(), O_WRONLY | O_CREAT, 0600));
+  assert(fails_naming(dir + "/file"));
+  printf("no directory ok\n");
   return 0;
 }

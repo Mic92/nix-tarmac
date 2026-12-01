@@ -623,7 +623,23 @@ PackCas::PackCas(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 PackCas::~PackCas() = default;
 
-auto PackCas::open(const std::string &dir) -> std::unique_ptr<PackCas> {
+auto PackCas::open(const std::string &spelled) -> std::unique_ptr<PackCas> {
+  // the resolved directory: a reset renames it, so a symlink to the cache
+  // still names the cache after one. A reset that takes the name between
+  // the two calls asks for both again, as in open_once.
+  std::string dir;
+  try {
+    std::error_code err;
+    do {
+      std::filesystem::create_directories(spelled);
+      dir = std::filesystem::canonical(spelled, err).string();
+    } while (err == std::errc::no_such_file_or_directory);
+    if (err) {
+      throw std::filesystem::filesystem_error("canonical", spelled, err);
+    }
+  } catch (const std::exception &failure) {
+    throw std::runtime_error("cache " + spelled + ": " + failure.what());
+  }
   for (bool reset = false;;) {
     auto impl = std::make_unique<Impl>();
     try {
@@ -645,7 +661,7 @@ auto PackCas::open(const std::string &dir) -> std::unique_ptr<PackCas> {
       if (dynamic_cast<const CorruptError *>(&failure) == nullptr) {
         // any other failure says nothing about the cache's content: the cache
         // stays, and the error says where it is
-        throw std::runtime_error("cache " + dir + ": " + failure.what());
+        throw std::runtime_error("cache " + spelled + ": " + failure.what());
       }
       // Openers that found this directory's index damaged take turns on a
       // lock of the directory, which no writer takes. The first takes the
