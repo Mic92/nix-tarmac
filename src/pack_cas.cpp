@@ -371,6 +371,9 @@ struct PackCas::Impl {
   uint64_t committed_end = 0; // pack size covered by committed index
   uint64_t end = 0;           // pack size including current batch
   uint64_t batch_bytes = 0;
+  // the batch was open when an ingest began: it is that caller's, and a
+  // failed pack flush leaves it open
+  bool callers_batch = false;
 
   std::string compress_buf;
 
@@ -519,6 +522,7 @@ struct PackCas::Impl {
       end = committed_end = mapping->file_size();
       mapping->size = end;
       batch_bytes = 0;
+      callers_batch = false;
     } catch (...) {
       if (wtxn != nullptr) {
         mdb_txn_abort(wtxn);
@@ -532,30 +536,42 @@ struct PackCas::Impl {
   // Durable: pack and index are on disk at return, with every earlier
   // commit. Not durable, on a system with a boot identity: the commit
   // waits for no disk, after a marker that names the boot.
+  // On a failure the flock is released, and the batch is discarded
+  // unless its index commit was already done (a failed flush). Only a
+  // failed pack flush of an ingest's caller's batch ends nothing.
   void commit_batch(bool durable) {
     auto mapping = current();
     durable = durable || boot.empty();
     if (!durable) {
       mark_unsynced();
     } else if (data_sync(mapping->pack_fd) < 0) {
+      const int err = errno;
+      if (!callers_batch) {
+        abort_batch();
+      }
+      errno = err;
       sys_err("fdatasync pack");
     }
     // lmdb.h: "This flag may be changed at any time"; it is, under the
     // write txn of each commit
     mdb_check(mdb_env_set_flags(env, MDB_NOSYNC, durable ? 0 : 1),
               "env_set_flags");
-    mdb_check(mdb_txn_commit(wtxn), "txn_commit");
-    wtxn = nullptr;
-    if (durable) {
-      mdb_check(mdb_env_sync(env, 1), "env_sync");
-      if (unlinkat(dir_fd, kMarker, 0) == 0 ? fsync(dir_fd) < 0
-                                            : errno != ENOENT) {
-        sys_err("unmark " + dir);
-      }
+    const int res = mdb_txn_commit(wtxn);
+    wtxn = nullptr; // freed by LMDB, committed or not
+    if (res != MDB_SUCCESS) {
+      abort_batch();
+      mdb_check(res, "txn_commit");
     }
     committed_end = end;
     mapping->size = end;
+    const int synced = durable ? mdb_env_sync(env, 1) : 0;
+    if (durable && synced == 0 &&
+        (unlinkat(dir_fd, kMarker, 0) == 0 ? fsync(dir_fd) < 0
+                                           : errno != ENOENT)) {
+      sys_err("unmark " + dir);
+    }
     unlock_writer();
+    mdb_check(synced, "env_sync");
   }
 
   // the marker that names this boot, written whole by a rename and on disk
@@ -588,8 +604,10 @@ struct PackCas::Impl {
   }
 
   void abort_batch() {
-    mdb_txn_abort(wtxn);
-    wtxn = nullptr;
+    if (wtxn != nullptr) {
+      mdb_txn_abort(wtxn);
+      wtxn = nullptr;
+    }
     // drop appended-but-uncommitted bytes; we still hold the flock
     auto mapping = current();
     if (ftruncate(mapping->pack_fd, static_cast<off_t>(committed_end)) == 0) {
@@ -947,6 +965,16 @@ void PackCas::commit() {
     impl_->commit_batch(false);
   }
 }
+
+void PackCas::abort() noexcept {
+  if (impl_->batch_txn() != nullptr) {
+    impl_->abort_batch();
+  }
+}
+
+auto PackCas::in_batch() const -> bool { return impl_->batch_txn() != nullptr; }
+
+void PackCas::keep_batch() { impl_->callers_batch = true; }
 
 auto PackCas::pack_size() -> uint64_t { return impl_->current()->file_size(); }
 
