@@ -37,6 +37,10 @@ public:
   [[nodiscard]] auto size(std::string_view hash, uint64_t &out) -> bool;
   [[nodiscard]] auto has(std::string_view hash) -> bool;
   void sync();
+  // sync(), except in a cache that no sync() has stored in, on a system
+  // with a boot identity: there it waits for no disk, and the next open
+  // after an unclean shutdown empties the cache
+  void commit();
 
   auto pack_size() -> uint64_t;
   void compact(const std::function<bool(std::string_view)> &live);

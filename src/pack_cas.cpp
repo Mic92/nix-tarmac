@@ -71,6 +71,8 @@ constexpr std::string_view kFormat = "2";
 // the format of a cache created on a system with a boot identity, until a
 // batch ended by sync() makes it an ordinary one
 constexpr std::string_view kEvalOnly = "2-eval-only";
+// names the boot of the commits made without a sync
+constexpr const char *kMarker = "unsynced";
 
 [[noreturn]] void sys_err(const std::string &what) {
   throw std::system_error(errno, std::generic_category(), what);
@@ -149,7 +151,8 @@ private:
 // commits or aborts an owned write txn; joins an open batch txn instead
 class WriteTxn {
 public:
-  WriteTxn(MDB_env *env, MDB_txn *wtxn) : owned_(wtxn == nullptr), txn_(wtxn) {
+  WriteTxn(MDB_env *env, MDB_txn *wtxn)
+      : env_(env), owned_(wtxn == nullptr), txn_(wtxn) {
     if (owned_) {
       mdb_check(mdb_txn_begin(env, nullptr, 0, &txn_), "txn_begin");
     }
@@ -166,6 +169,8 @@ public:
   [[nodiscard]] auto get() const -> MDB_txn * { return txn_; }
   void commit() {
     if (owned_) {
+      // synced, whatever a batch's commit set before
+      mdb_check(mdb_env_set_flags(env_, MDB_NOSYNC, 0), "env_set_flags");
       MDB_txn *txn = txn_;
       txn_ = nullptr;
       mdb_check(mdb_txn_commit(txn), "txn_commit");
@@ -173,6 +178,7 @@ public:
   }
 
 private:
+  MDB_env *env_;
   bool owned_;
   MDB_txn *txn_;
 };
@@ -348,6 +354,8 @@ struct PackCas::Impl {
   MDB_dbi meta{};
   int lock_fd = -1;
   std::string boot = boot_id();
+  // this handle's last commit was one without a sync
+  bool unsynced = false;
   // the last thing lock_writer() did was fail to get the lock
   mutable bool lock_denied = false;
 
@@ -379,6 +387,17 @@ struct PackCas::Impl {
   ~Impl() {
     if (wtxn != nullptr) {
       abort_batch();
+    }
+    // what this handle committed without a sync is on disk once it closes
+    if (unsynced) {
+      try {
+        begin_batch();
+        commit_batch(true, false);
+      } catch (...) {
+        if (wtxn != nullptr) {
+          abort_batch();
+        }
+      }
     }
     retired.clear();
     cur.reset();
@@ -526,20 +545,62 @@ struct PackCas::Impl {
     }
   }
 
-  void commit_batch() {
+  // Durable: pack and index are on disk at return, with every earlier
+  // commit, and a batch that stored makes the cache an ordinary one. Not
+  // durable, in an eval-only cache on a system with a boot identity: the
+  // commit waits for no disk, after a marker that names the boot.
+  void commit_batch(bool durable, bool stored = true) {
     auto mapping = current();
-    if (eval_only(wtxn)) {
+    const bool eval = eval_only(wtxn);
+    durable = durable || !eval || boot.empty();
+    if (durable && eval && stored) {
       write_format(wtxn, kFormat);
     }
-    if (data_sync(mapping->pack_fd) < 0) {
+    if (!durable) {
+      mark_unsynced();
+    } else if (data_sync(mapping->pack_fd) < 0) {
       sys_err("fdatasync pack");
     }
+    // lmdb.h: "This flag may be changed at any time"; it is, under the
+    // write txn of each commit
+    mdb_check(mdb_env_set_flags(env, MDB_NOSYNC, durable ? 0 : 1),
+              "env_set_flags");
     mdb_check(mdb_txn_commit(wtxn), "txn_commit");
     wtxn = nullptr;
-    mdb_check(mdb_env_sync(env, 1), "env_sync");
+    if (durable) {
+      mdb_check(mdb_env_sync(env, 1), "env_sync");
+      if (unlinkat(dir_fd, kMarker, 0) == 0 ? fsync(dir_fd) < 0
+                                            : errno != ENOENT) {
+        sys_err("unmark " + dir);
+      }
+    }
+    unsynced = !durable;
     committed_end = end;
     mapping->size = end;
     unlock_writer();
+  }
+
+  // the marker that names this boot, written whole by a rename and on disk
+  // with its name before the commit
+  void mark_unsynced() const {
+    if (const int fd = open_at(dir_fd, kMarker, O_RDONLY | O_CLOEXEC);
+        fd >= 0 && read_line(fd) == boot) {
+      return;
+    }
+    const std::string tmp = std::string(kMarker) + ".tmp";
+    const int fd =
+        open_at(dir_fd, tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC);
+    if (fd < 0) {
+      sys_err("open " + dir + "/" + tmp);
+    }
+    const bool written = write(fd, boot.data(), boot.size()) ==
+                             static_cast<ssize_t>(boot.size()) &&
+                         fsync(fd) == 0;
+    close(fd);
+    if (!written || renameat(dir_fd, tmp.c_str(), dir_fd, kMarker) < 0 ||
+        fsync(dir_fd) < 0) {
+      sys_err("mark " + dir);
+    }
   }
 
   void abort_batch() {
@@ -731,6 +792,19 @@ void PackCas::open_once(const std::string &dir, Impl *impl) {
   if (impl->dir_fd < 0) {
     sys_err("open " + dir);
   }
+  // Commits without a sync of another boot may be lost or torn, so the
+  // index is not read. Without a boot identity which boot it was is not
+  // known: the cache is left as it is.
+  if (const int fd = open_at(impl->dir_fd, kMarker, O_RDONLY | O_CLOEXEC);
+      fd >= 0) {
+    if (impl->boot.empty()) {
+      close(fd);
+      throw std::runtime_error("commits without a sync of an unknown boot");
+    }
+    if (read_line(fd) != impl->boot) {
+      throw CorruptError("commits without a sync of another boot");
+    }
+  }
   const std::string idx_dir = dir + "/index";
   if (mkdir(idx_dir.c_str(), kDirMode) < 0 && errno != EEXIST) {
     sys_err("mkdir " + idx_dir);
@@ -881,7 +955,13 @@ auto PackCas::has(std::string_view hash) -> bool {
 
 void PackCas::sync() {
   if (impl_->wtxn != nullptr) {
-    impl_->commit_batch();
+    impl_->commit_batch(true);
+  }
+}
+
+void PackCas::commit() {
+  if (impl_->wtxn != nullptr) {
+    impl_->commit_batch(false);
   }
 }
 

@@ -99,7 +99,10 @@ nothing.
 Without a path, `tarmac://` uses the shared cache described above.
 Eval records survive as long as something reads them. Pass an
 explicit path like `tarmac:///var/cache/evalstore` for an isolated
-store with its own retention.
+store with its own retention. On Linux a cache directory that only the
+eval store has written to does not wait for the disk on a write; after
+an unclean shutdown, or at the next boot after an evaluator writing to
+it was killed, it starts empty.
 
 ## Installation
 
