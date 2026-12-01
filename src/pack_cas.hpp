@@ -37,6 +37,17 @@ public:
   [[nodiscard]] auto size(std::string_view hash, uint64_t &out) -> bool;
   [[nodiscard]] auto has(std::string_view hash) -> bool;
   void sync();
+  // sync(), except on a system with a boot identity: there it waits for
+  // no disk, and the next open after an unclean shutdown empties the cache
+  void commit();
+  // drops the batch this thread has open, if any: its blobs, its records
+  // and the writer lock. For a write that failed part way.
+  void abort() noexcept;
+  // whether this thread has a batch open
+  [[nodiscard]] auto in_batch() const -> bool;
+  // the open batch is left open by a pack flush that fails, for a
+  // later sync() to commit, where any other batch is dropped
+  void keep_batch();
 
   auto pack_size() -> uint64_t;
   void compact(const std::function<bool(std::string_view)> &live);
@@ -50,10 +61,37 @@ public:
       const std::function<bool(std::string_view, std::string_view)> &callback);
 
 private:
-  static auto open_once(const std::string &dir) -> std::unique_ptr<PackCas>;
   struct Impl;
+  // fills impl; after a failure impl holds what the attempt had opened
+  static void open_once(const std::string &dir, Impl *impl);
   explicit PackCas(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
+};
+
+// Made while this thread has no batch open: drops the batch the thread
+// has open when the scope is left, so a write that failed part way does
+// not keep the writer until this process commits again or exits. Made
+// while it has one: that batch is the caller's, the guard drops nothing
+// when the scope is left, and a failed pack flush leaves that batch open.
+class BatchGuard {
+public:
+  explicit BatchGuard(PackCas &cas) : cas_(cas.in_batch() ? nullptr : &cas) {
+    if (cas_ == nullptr) {
+      cas.keep_batch();
+    }
+  }
+  ~BatchGuard() {
+    if (cas_ != nullptr) {
+      cas_->abort();
+    }
+  }
+  BatchGuard(const BatchGuard &) = delete;
+  BatchGuard(BatchGuard &&) = delete;
+  auto operator=(const BatchGuard &) -> BatchGuard & = delete;
+  auto operator=(BatchGuard &&) -> BatchGuard & = delete;
+
+private:
+  PackCas *cas_;
 };
 
 #endif
