@@ -86,5 +86,11 @@ lib.makeScope newScope (
       bash ${./tests/after_reset.sh} ${self.default}/lib/nix/plugins $TMPDIR/work
       touch $out
     '';
+
+    # a C API client of a tarmac store refuses answers from a replaced cache
+    c-api-after-reset = self.callPackage ./tests/c-api-after-reset.nix {
+      nix = nixVersions.latest;
+      plugin = self.default;
+    };
   }
 )
