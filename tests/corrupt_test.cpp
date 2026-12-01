@@ -2,6 +2,7 @@
 #include "test_tmp.hpp"
 
 #include "pack_cas.hpp"
+#include "tree.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -89,6 +90,28 @@ int main(int argc, char **argv) {
     }
     assert(errors > 0);
     printf("live truncation ok: %zu errors\n", errors);
+  }
+
+  // a tree entry named other than by one file name: readTree must throw
+  {
+    TreeStore store(PackCas::open(dir + "/names"));
+    const std::string blob = store.putBlob("x");
+    auto reads = [&](const std::string &name) -> bool {
+      const std::string tree = store.putTree({{name, 'r', blob}});
+      try {
+        (void) store.readTree(tree);
+        return true;
+      } catch (const CorruptError &) {
+        return false;
+      }
+    };
+    assert(reads("a") && reads(".a") && reads("..."));
+    assert(!reads(""));
+    assert(!reads("."));
+    assert(!reads(".."));
+    assert(!reads("a/b"));
+    assert(!reads(std::string("a\0b", 3)));
+    printf("tree entry names ok\n");
   }
 
   // trashed index: open() must wipe and start fresh
