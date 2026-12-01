@@ -96,6 +96,10 @@ Eval records survive as long as something reads them. Pass an
 explicit path like `tarmac:///var/cache/evalstore` for an isolated
 store with its own retention.
 
+A process opens each cache once, however its path is spelled and
+through any symlink to it: the fetcher and a `tarmac://` store on the
+same directory share it.
+
 ## Installation
 
 On NixOS, add the flake input and import the module:
