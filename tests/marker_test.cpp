@@ -1,13 +1,14 @@
-// A cache created on a system with a boot identity is of a kind of its own
-// until a batch ended by sync() makes it an ordinary one, in that commit;
-// an ordinary cache stays one. Without a boot identity a cache is created
-// ordinary. In a cache of that kind commit() waits for no disk, after a
-// marker that names the boot; an open that finds the marker of another
-// boot empties the cache.
+// On a system with a boot identity commit() waits for no disk, after a
+// marker that names the boot, in every cache, one a fetch stored in too;
+// an open that finds the marker of another boot empties the cache. Without
+// a boot identity commit() is sync().
 #include "test_tmp.hpp"
 
 #include "pack_cas.hpp"
+#include "tree.hpp"
 
+#include <archive.h>
+#include <archive_entry.h>
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -36,7 +37,7 @@ const char *const kBootId = "/proc/sys/kernel/random/boot_id";
 // open() of kBootId fails, as on a system without procfs
 bool hide_boot = false;
 // while logging: f fsync of a file, d of a directory, r renameat,
-// s fdatasync, m msync with MS_SYNC
+// s fdatasync, m msync with MS_SYNC, u unlinkat
 bool logging = false;
 std::string calls;
 
@@ -49,21 +50,31 @@ auto line_of(const std::string &path) -> std::string {
   return line;
 }
 
-auto format(PackCas &cas) -> std::string {
-  std::string out;
-  assert(cas.meta_get("format", out));
-  return out;
-}
-
-void kind(const std::string &dir) {
-  {
-    auto cas = PackCas::open(dir);
-    assert(format(*cas) == (has_boot() ? "2-eval-only" : "2"));
-    (void)cas->put("fetched");
-    cas->sync();
-    assert(format(*cas) == "2");
-  }
-  assert(format(*PackCas::open(dir)) == "2");
+// a tarball of one file, stored as the fetcher stores one: its batch ends
+// in sync(); returns the tree's id
+auto fetch(const std::string &dir) -> std::string {
+  std::string tar(1 << 16, '\0');
+  size_t used = 0;
+  archive *out = archive_write_new();
+  archive_write_set_format_pax_restricted(out);
+  archive_write_open_memory(out, tar.data(), tar.size(), &used);
+  const std::string data = "fetched";
+  archive_entry *entry = archive_entry_new();
+  archive_entry_set_pathname(entry, "root/file");
+  archive_entry_set_filetype(entry, AE_IFREG);
+  archive_entry_set_perm(entry, 0644);
+  archive_entry_set_size(entry, static_cast<int64_t>(data.size()));
+  assert(archive_write_header(out, entry) == ARCHIVE_OK);
+  assert(archive_write_data(out, data.data(), data.size()) ==
+         static_cast<ssize_t>(data.size()));
+  archive_entry_free(entry);
+  assert(archive_write_close(out) == ARCHIVE_OK);
+  archive_write_free(out);
+  archive *in = archive_read_new();
+  archive_read_support_format_all(in);
+  assert(archive_read_open_memory(in, tar.data(), used) == ARCHIVE_OK);
+  TreeStore store(PackCas::open(dir));
+  return ingest_archive(store, in).root;
 }
 
 // a process that commits each item without a sync and ends without
@@ -106,12 +117,13 @@ void marked(const std::string &dir) {
   auto cas = PackCas::open(dir);
   (void)cas->put("e");
   cas->sync();
-  assert(!std::filesystem::exists(marker) && format(*cas) == "2");
+  assert(!std::filesystem::exists(marker));
 }
 
 // The marker's file is synced, renamed in and its directory synced before
 // the commit, which flushes neither pack nor index; then a commit outside
-// a batch flushes the index again.
+// a batch flushes the index again. sync() flushes pack, then index, then
+// removes the marker.
 void order(const std::string &dir) {
   auto cas = PackCas::open(dir);
   (void)cas->put("first");
@@ -127,31 +139,52 @@ void order(const std::string &dir) {
   cas->meta_put("lone", "commit");
   logging = false;
   assert(!calls.empty() && calls.find_first_not_of('m') == std::string::npos);
+  (void)cas->put("third");
+  calls.clear();
+  logging = true;
+  cas->sync();
+  logging = false;
+  const size_t unmark = calls.find('u');
+  assert(calls.starts_with("sm") && unmark != std::string::npos &&
+         calls.find_first_not_of('m', 1) == unmark && calls.substr(unmark) == "ud");
 }
 
-// a commit() after sync() made the cache ordinary flushes pack and index
-void ordinary(const std::string &dir) {
+// in a cache a fetch stored in, commit() too puts the marker first and
+// flushes neither pack nor index; after another handle's sync() removed
+// the marker, the next commit() writes it again
+void after_fetch(const std::string &dir) {
+  (void)fetch(dir);
   auto cas = PackCas::open(dir);
-  (void)cas->put("fetched");
-  cas->sync();
   (void)cas->put("evaluated");
   calls.clear();
   logging = true;
   cas->commit();
   logging = false;
-  assert(calls.starts_with("sm") && !std::filesystem::exists(dir + "/unsynced"));
+  assert(calls == "frd");
+  {
+    auto other = PackCas::open(dir);
+    (void)other->put("synced elsewhere");
+    other->sync();
+  }
+  assert(!std::filesystem::exists(dir + "/unsynced"));
+  (void)cas->put("again");
+  cas->commit();
+  assert(line_of(dir + "/unsynced") == line_of(kBootId));
 }
 
-// the marker of another boot: the open empties the cache
+// the marker of another boot: the open empties the cache, the fetched
+// tree with it
 void other_boot(const std::string &dir) {
+  const std::string tree = fetch(dir);
   commit_unclosed(dir, {"lost"});
   std::ofstream(dir + "/unsynced") << "another boot";
-  assert(!PackCas::open(dir)->has(blake3_hash("lost")));
+  assert(!PackCas::open(dir)->has(tree));
   assert(!PackCas::open(dir)->has(blake3_hash("lost")));
 }
 
 // An opener without a boot identity that finds a marker throws, and
-// neither reads nor removes the cache; its own commits are synced.
+// neither reads nor removes the cache; its own commits are synced, the
+// pack before the index.
 void unknown_boot(const std::string &dir) {
   commit_unclosed(dir, {"kept"});
   hide_boot = true;
@@ -170,9 +203,12 @@ void unknown_boot(const std::string &dir) {
   {
     auto cas = PackCas::open(fresh);
     (void)cas->put("synced");
+    calls.clear();
+    logging = true;
     cas->commit();
-    assert(!std::filesystem::exists(fresh + "/unsynced"));
-    assert(format(*cas) == "2");
+    logging = false;
+    assert(calls.starts_with("sm") &&
+           !std::filesystem::exists(fresh + "/unsynced"));
   }
   hide_boot = false;
 }
@@ -227,22 +263,26 @@ renameat(int from_dir, const char *from, int to_dir, const char *to) noexcept {
   return static_cast<int>(
       syscall(SYS_renameat2, from_dir, from, to_dir, to, 0));
 }
+
+extern "C" __attribute__((visibility("default"))) int
+unlinkat(int dir, const char *path, int flags) noexcept {
+  if (logging) {
+    calls += 'u';
+  }
+  return static_cast<int>(syscall(SYS_unlinkat, dir, path, flags));
+}
 #endif
 
 int main(int argc, char **argv) {
   const std::string dir =
       argc > 1 ? argv[1] : make_test_dir("packcas-marker-test");
   alarm(kBound);
-  kind(dir + "/kind");
 #ifdef __linux__
-  hide_boot = true;
-  kind(dir + "/unknown");
-  hide_boot = false;
   // procfs names the boot, as in the build sandbox
   assert(has_boot());
   marked(dir + "/marked");
   order(dir + "/order");
-  ordinary(dir + "/ordinary");
+  after_fetch(dir + "/after-fetch");
   other_boot(dir + "/other");
   unknown_boot(dir + "/unknown-boot");
 #endif
