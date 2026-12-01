@@ -257,29 +257,36 @@ struct TarmacStoreConfig : std::enable_shared_from_this<TarmacStoreConfig>,
 // not hold that path. Whether the path was printed, or copied to another
 // store, cannot be seen from here: an exit handler looks at the caches a
 // path was taken from, says so at the first one replaced, and ends the
-// process with status 1. An exit handler can set a status only by _Exit,
-// which runs nothing that exit() had still to run: the output streams of
-// the C library are flushed first.
+// process with status 1, or with the status of a process that was failing
+// already (glibc's on_exit passes it; elsewhere it is unknown). An exit
+// handler can set a status only by _Exit, which runs nothing that exit()
+// had still to run: the output streams of the C library are flushed first.
 void warnAtExitIfReplaced(const std::shared_ptr<Ctx> &ctx) {
   static std::mutex mutex;
   static std::vector<std::shared_ptr<Ctx>> caches;
+  static constexpr auto check = [](int status) {
+    const std::scoped_lock exiting(mutex);
+    for (const auto &cache : caches) {
+      try {
+        cache->store.cas().check_live();
+      } catch (const ReplacedError &err) {
+        const std::string line =
+            std::string("warning: ") + err.what() +
+            "; the new cache may not hold a path taken from it\n";
+        std::fputs(line.c_str(), stderr);
+        std::fflush(nullptr);
+        // the low 8 bits are the status: 256 would end the process with 0
+        std::_Exit((status & 0xff) != 0 ? status : 1);
+      }
+    }
+  };
   const std::scoped_lock lock(mutex);
   if (caches.empty()) {
-    std::atexit([] {
-      const std::scoped_lock exiting(mutex);
-      for (const auto &cache : caches) {
-        try {
-          cache->store.cas().check_live();
-        } catch (const ReplacedError &err) {
-          const std::string line =
-              std::string("warning: ") + err.what() +
-              "; the new cache may not hold a path taken from it\n";
-          std::fputs(line.c_str(), stderr);
-          std::fflush(nullptr);
-          std::_Exit(1);
-        }
-      }
-    });
+#ifdef __GLIBC__
+    on_exit([](int status, void * /*arg*/) { check(status); }, nullptr);
+#else
+    std::atexit([] { check(0); });
+#endif
   }
   caches.push_back(ctx);
 }
