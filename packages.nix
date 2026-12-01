@@ -85,8 +85,8 @@ lib.makeScope newScope (
       plugin = self.default;
     };
 
-    # an object stored through the eval store is one synchronous flush of
-    # the index
+    # an object stored through the eval store is at most one synchronous
+    # flush of the index
     eval-store = self.callPackage ./eval-store.nix {
       nix = nixVersions.latest;
       plugin = self.default;

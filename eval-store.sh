@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # eval-store.sh PLUGIN_DIR WORK: a derivation or a path stored through the
-# plugin's eval store costs one synchronous flush of the index, and is there
-# for a second process. The flushes are counted by a preloaded msync that
-# passes every call on. Two evaluations, each into a fresh store, differ in
+# plugin's eval store costs one synchronous flush of the index (none where
+# the kernel names its boot), and is there for a second process. The
+# flushes are counted by a preloaded msync that passes every call on.
+# Two evaluations, each into a fresh store, differ in
 # how many objects they store: what a process flushes however much it
 # stores (opening the index, for one) is in both and drops out of the
 # difference. Offline, no nixpkgs. Linux only: LD_PRELOAD.
@@ -69,12 +70,16 @@ flushes() {
 
 n_few=$(flushes few "${few[@]}")
 n_many=$(flushes many "${many[@]}")
-want=$((many[0] + many[1] + many[2] - few[0] - few[1] - few[2]))
+more=$((many[0] + many[1] + many[2] - few[0] - few[1] - few[2]))
+want=$more
+# where the kernel names its boot, the fresh store commits behind the boot
+# marker without a sync: no flush per object
+[[ ! -r /proc/sys/kernel/random/boot_id ]] || want=0
 got=$((n_many - n_few))
 [[ $got -eq $want ]] || {
-  echo "FAIL: $want objects more should take $want synchronous index" \
+  echo "FAIL: $more objects more should take $want synchronous index" \
     "flushes more, took $got ($n_few and $n_many)" >&2
   exit 1
 }
-echo "OK: $want objects more took $got synchronous index flushes more" \
+echo "OK: $more objects more took $got synchronous index flushes more" \
   "($n_few and $n_many)"
