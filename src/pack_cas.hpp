@@ -30,6 +30,10 @@ public:
   auto operator=(PackCas &&) -> PackCas & = delete;
 
   [[nodiscard]] auto put(std::string_view data) -> std::string;
+  // put() commits a batch that has grown large and frees the writer lock.
+  // hook(hash) runs before that commit and in its transaction, with the
+  // blob just put, so the caller can root what the batch holds so far.
+  void on_size_commit(std::function<void(std::string_view)> hook);
   [[nodiscard]] auto get(std::string_view hash, std::string &out) -> bool;
   // out points into the mmap (raw blobs) or into scratch (compressed)
   [[nodiscard]] auto get_view(std::string_view hash, std::string &scratch,

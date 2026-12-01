@@ -306,6 +306,7 @@ struct PackCas::Impl {
   uint64_t batch_bytes = 0;
 
   std::string compress_buf;
+  std::function<void(std::string_view)> size_commit_hook;
 
   Impl() = default;
   Impl(const Impl &) = delete;
@@ -645,9 +646,17 @@ auto PackCas::put(std::string_view data) -> std::string {
   impl.end += stored.size();
   impl.batch_bytes += stored.size();
   if (impl.batch_bytes >= kAutoSyncBytes) {
+    if (impl.size_commit_hook) {
+      impl.batch_bytes = 0; // the hook's own puts do not come back here
+      impl.size_commit_hook(hash);
+    }
     sync();
   }
   return hash;
+}
+
+void PackCas::on_size_commit(std::function<void(std::string_view)> hook) {
+  impl_->size_commit_hook = std::move(hook);
 }
 
 // pread: immune to truncation, unlike the mmap

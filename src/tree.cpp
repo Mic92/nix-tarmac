@@ -120,6 +120,17 @@ auto flush_tree(TreeStore &store, MemNode &root) -> std::string {
   return std::move(root.id);
 }
 
+// the tree as it stands, without consuming it
+auto snapshot_tree(TreeStore &store, const MemNode &dir) -> std::string {
+  std::vector<TreeEntry> entries;
+  entries.reserve(dir.children.size());
+  for (const auto &[name, sub] : dir.children) {
+    entries.push_back(
+        {name, sub.type, sub.type == 'd' ? snapshot_tree(store, sub) : sub.id});
+  }
+  return store.putTree(entries);
+}
+
 auto lookup_node(const MemNode &root,
                  const std::vector<std::string_view> &comps)
     -> const MemNode * {
@@ -436,6 +447,19 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
   IngestResult res;
   MemNode root;
   TarItem item;
+  // A large ingest is committed in pieces, and the writer lock is free
+  // after each. Until the root below exists, another process's collection
+  // would drop the blobs of an earlier piece, so each piece carries roots
+  // of its own: the tree so far, and the blob just put, which is not in
+  // that tree yet. They expire like any other root.
+  store.cas().on_size_commit([&](std::string_view blob) -> void {
+    store.registerRoot(snapshot_tree(store, root));
+    store.registerRoot(std::string(blob), false);
+  });
+  // the hook names this frame: it goes before the tree is consumed below,
+  // and on a throw
+  std::unique_ptr<PackCas, void (*)(PackCas *)> unhook(
+      &store.cas(), [](PackCas *cas) -> void { cas->on_size_commit(nullptr); });
   try {
     while (queue.pop(item)) {
       apply_item(store, root, item, res);
@@ -444,6 +468,7 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
     queue.close(); // unblock the producer so jthread can join
     throw;
   }
+  unhook.reset();
   producer.join();
   if (queue.err) {
     std::rethrow_exception(queue.err);
