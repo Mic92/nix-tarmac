@@ -78,6 +78,7 @@ int main(int argc, char **argv) {
     return true;
   });
   assert(probed);
+  assert(exec_probe(dir) == 0); // the compacted pack is mapped
   printf("cloexec ok\n");
 #else
   (void)argc;
