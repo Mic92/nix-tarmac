@@ -30,5 +30,21 @@ runCommand "nix-tarmac-one-cache"
       echo "FAIL: tarmac://<dir>/ and <dir>: $opens read-write opens of the index in the traced run, not 1" >&2
       exit 1
     fi
+
+    # a cache reached through a symlink and reset at open (its poison
+    # file): the reset replaces the directory the symlink names, not the
+    # symlink
+    args=(--extra-experimental-features 'nix-command flakes' --impure --raw
+      --store "local?root=$TMPDIR/root" --plugin-files ${plugin}/lib/nix/plugins
+      --expr "(builtins.fetchTree { type = \"tarball\"; url = \"file://$PWD/src.tar.gz\"; }).narHash")
+    mkdir -p linked/nix linked/real
+    ln -s $PWD/linked/real linked/nix/tarmac
+    XDG_CACHE_HOME=$PWD/linked nix eval "''${args[@]}" >/dev/null
+    echo test >linked/real/poison
+    XDG_CACHE_HOME=$PWD/linked nix eval "''${args[@]}" >/dev/null
+    if [[ ! -L linked/nix/tarmac || -e linked/real/poison ]]; then
+      echo "FAIL: a symlinked cache reset at open: symlink $(test -L linked/nix/tarmac && echo kept || echo gone), poison $(test -e linked/real/poison && echo left || echo removed)" >&2
+      exit 1
+    fi
     touch $out
   ''
