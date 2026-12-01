@@ -34,6 +34,8 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -250,11 +252,51 @@ struct TarmacStoreConfig : std::enable_shared_from_this<TarmacStoreConfig>,
   }
 };
 
+// A path taken from a cache, written or found valid, may be printed. If a
+// reset has replaced the cache when the process exits, the new cache may
+// not hold that path. Whether the path was printed, or copied to another
+// store, cannot be seen from here: an exit handler looks at the caches a
+// path was taken from, says so at the first one replaced, and ends the
+// process with status 1, or with the status of a process that was failing
+// already (glibc's on_exit passes it; elsewhere it is unknown). An exit
+// handler can set a status only by _Exit, which runs nothing that exit()
+// had still to run: the output streams of the C library are flushed first.
+void warnAtExitIfReplaced(const std::shared_ptr<Ctx> &ctx) {
+  static std::mutex mutex;
+  static std::vector<std::shared_ptr<Ctx>> caches;
+  static constexpr auto check = [](int status) {
+    const std::scoped_lock exiting(mutex);
+    for (const auto &cache : caches) {
+      try {
+        cache->store.cas().check_live();
+      } catch (const ReplacedError &err) {
+        const std::string line =
+            std::string("warning: ") + err.what() +
+            "; the new cache may not hold a path taken from it\n";
+        std::fputs(line.c_str(), stderr);
+        std::fflush(nullptr);
+        // the low 8 bits are the status: 256 would end the process with 0
+        std::_Exit((status & 0xff) != 0 ? status : 1);
+      }
+    }
+  };
+  const std::scoped_lock lock(mutex);
+  if (caches.empty()) {
+#ifdef __GLIBC__
+    on_exit([](int status, void * /*arg*/) { check(status); }, nullptr);
+#else
+    std::atexit([] { check(0); });
+#endif
+  }
+  caches.push_back(ctx);
+}
+
 struct TarmacStore : nix::Store {
   using Config = TarmacStoreConfig;
 
   nix::ref<const Config> config;
   std::shared_ptr<Ctx> state;
+  std::once_flag tookPathOnce;
   std::once_flag publicKeysOnce;
   nix::PublicKeys publicKeysCache;
 
@@ -262,6 +304,11 @@ struct TarmacStore : nix::Store {
       : Store{*conf}, config(conf), state(Ctx::get(conf->dir)) {}
 
   void anchor() override {}
+
+  // this store wrote a path or found one valid
+  void tookPath() {
+    std::call_once(tookPathOnce, warnAtExitIfReplaced, state);
+  }
 
   auto publicKeys() -> const nix::PublicKeys & {
     std::call_once(publicKeysOnce,
@@ -301,6 +348,8 @@ struct TarmacStore : nix::Store {
       state->store.cas().meta_del(metaKey(kPathPrefix, path));
       return std::nullopt;
     }
+    state->store.cas().check_live();
+    tookPath();
     state->store.touchRoot(rec.root_id, rec.root_type == 'd');
     return rec;
   }
@@ -315,6 +364,8 @@ struct TarmacStore : nix::Store {
       state->store.cas().meta_del(metaKey(kDrvPrefix, path));
       return std::nullopt;
     }
+    state->store.cas().check_live();
+    tookPath();
     state->store.touchRoot(*id, false);
     return id;
   }
@@ -425,6 +476,10 @@ struct TarmacStore : nix::Store {
         break;
       }
     }
+    if (res) {
+      state->store.cas().check_live();
+      tookPath();
+    }
     return res;
   }
 
@@ -452,6 +507,7 @@ struct TarmacStore : nix::Store {
     metaPut(kPathPrefix, info.path, rec.encode());
     // commit promptly, the writer flock blocks other eval workers
     state->store.sync();
+    tookPath();
   }
 
   void addToStore(const nix::ValidPathInfo &info, nix::Source &source,
@@ -515,6 +571,7 @@ struct TarmacStore : nix::Store {
       state->store.registerRoot(id, false);
       metaPut(kDrvPrefix, drvPath, id);
       state->store.sync();
+      tookPath();
     }
     return drvPath;
   }

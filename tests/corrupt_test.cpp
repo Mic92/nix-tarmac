@@ -12,6 +12,8 @@
 #include <vector>
 
 int main(int argc, char **argv) {
+  // an open that never ends fails the test instead of hanging the check
+  alarm(60);
   std::string dir = argc > 1 ? argv[1] : make_test_dir("packcas-corrupt-test");
 
   std::mt19937_64 rng(7);
