@@ -213,7 +213,8 @@ int main(int argc, char **argv) {
   }
 
 #ifdef __linux__
-  // LMDB's corruption and version codes reset the cache, others do not
+  // LMDB's corruption codes reset the cache, others do not; a version
+  // mismatch names the remedy
   {
     std::string dir5 = dir + "/codes";
     for (int code : {MDB_INVALID, MDB_CORRUPTED, MDB_PAGE_NOTFOUND,
@@ -226,13 +227,18 @@ int main(int argc, char **argv) {
       }
       dbi_open_result = code;
       bool threw = false;
+      std::string text;
       try {
         (void) PackCas::open(dir5);
-      } catch (std::exception &) {
+      } catch (std::exception &err) {
         threw = true;
+        text = err.what();
       }
-      const bool resets = code != MDB_MAP_RESIZED && code != MDB_READERS_FULL;
+      const bool resets = code != MDB_VERSION_MISMATCH &&
+                          code != MDB_MAP_RESIZED && code != MDB_READERS_FULL;
       assert(threw != resets);
+      assert(code != MDB_VERSION_MISMATCH ||
+             text.find("remove the cache directory") != std::string::npos);
       assert(PackCas::open(dir5)->has(h) != resets);
     }
     printf("lmdb codes ok\n");

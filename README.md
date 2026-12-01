@@ -60,8 +60,9 @@ Entries unused for 30 days are garbage collected automatically. If
 the cache is detected as corrupt it is wiped and everything
 regenerates on the next run. Corrupt means an error that speaks of the
 cache's content: damage, or a format this build does not read. An open
-that fails for another reason (no file descriptors, no permission, a
-damage that LMDB reports as something else) leaves the cache alone and
+that fails for another reason (no file descriptors, no permission, an
+index written by another LMDB build, a damage that LMDB reports as
+something else) leaves the cache alone and
 names its directory in the error, and removing that directory is a
 cure if the error stays.
 
