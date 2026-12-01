@@ -68,7 +68,7 @@
           inherit (scope) plugin-dispatcher;
         }
         // nixpkgs.lib.optionalAttrs (nixpkgs.lib.hasSuffix "-linux" system) {
-          inherit (scope) after-reset;
+          inherit (scope) after-reset c-api-after-reset;
         }
       );
 
