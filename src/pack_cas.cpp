@@ -68,6 +68,9 @@ constexpr size_t kMinCompressSize = 64;
 constexpr std::string_view kPackPrefix = "pack.";
 // mismatch wipes the cache; bump when IndexEntry or the pack encoding changes
 constexpr std::string_view kFormat = "2";
+// the format of a cache created on a system with a boot identity, until a
+// batch ended by sync() makes it an ordinary one
+constexpr std::string_view kEvalOnly = "2-eval-only";
 
 [[noreturn]] void sys_err(const std::string &what) {
   throw std::system_error(errno, std::generic_category(), what);
@@ -290,6 +293,22 @@ auto open_at(int dir_fd, const std::string &name, int flags) -> int {
   return ::openat(dir_fd, name.c_str(), flags, kFileMode);
 }
 
+// a small file's first line; closes fd
+auto read_line(int fd) -> std::string {
+  std::array<char, 64> buf{};
+  const ssize_t got = read(fd, buf.data(), buf.size());
+  close(fd);
+  const std::string line(buf.data(), got > 0 ? static_cast<size_t>(got) : 0);
+  return line.substr(0, line.find('\n'));
+}
+
+// names this boot of the system; empty where the kernel names none
+auto boot_id() -> std::string {
+  const int fd =
+      open_file("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+  return fd < 0 ? "" : read_line(fd);
+}
+
 // whether path still names the directory that dir_fd has open
 auto names_dir(const std::string &path, int dir_fd) -> bool {
   struct stat named {};
@@ -328,6 +347,7 @@ struct PackCas::Impl {
   MDB_dbi blobs{};
   MDB_dbi meta{};
   int lock_fd = -1;
+  std::string boot = boot_id();
   // the last thing lock_writer() did was fail to get the lock
   mutable bool lock_denied = false;
 
@@ -508,6 +528,9 @@ struct PackCas::Impl {
 
   void commit_batch() {
     auto mapping = current();
+    if (eval_only(wtxn)) {
+      write_format(wtxn, kFormat);
+    }
     if (data_sync(mapping->pack_fd) < 0) {
       sys_err("fdatasync pack");
     }
@@ -572,7 +595,7 @@ struct PackCas::Impl {
     MDB_val val;
     const int res = mdb_get(txn, meta, &key, &val);
     if (res == MDB_SUCCESS) {
-      if (to_view(val) != kFormat) {
+      if (to_view(val) != kFormat && to_view(val) != kEvalOnly) {
         throw CorruptError("unsupported cache format");
       }
       return;
@@ -585,8 +608,23 @@ struct PackCas::Impl {
     if (stats.ms_entries != 0) {
       throw CorruptError("cache predates format versioning");
     }
-    val = to_val(kFormat);
+    write_format(txn, boot.empty() ? kFormat : kEvalOnly);
+  }
+
+  void write_format(MDB_txn *txn, std::string_view format) const {
+    MDB_val key = to_val("format");
+    MDB_val val = to_val(format);
     mdb_check(mdb_put(txn, meta, &key, &val, 0), "mdb_put format");
+  }
+
+  [[nodiscard]] auto eval_only(MDB_txn *txn) const -> bool {
+    MDB_val key = to_val("format");
+    MDB_val val;
+    const int res = mdb_get(txn, meta, &key, &val);
+    if (res != MDB_NOTFOUND) {
+      mdb_check(res, "mdb_get format");
+    }
+    return res == MDB_SUCCESS && to_view(val) == kEvalOnly;
   }
 
   // only safe with the writer lock. Lists and unlinks through the
