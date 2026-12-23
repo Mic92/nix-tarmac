@@ -422,6 +422,10 @@ auto TreeStore::hasTree(const std::string &tree_id) -> bool {
 
 auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
   const ArchivePtr guard(arc, archive_read_free);
+  // a failure anywhere below, in the archive or in a write, drops the
+  // batch opened below instead of keeping the writer until this process
+  // commits again; a batch the caller had open is left to the caller
+  const BatchGuard batch(store.cas());
   ItemQueue queue;
   int64_t newest = 0; // the producer's until it is joined
   std::jthread producer([&] -> void {
@@ -535,6 +539,11 @@ TreeStore::~TreeStore() {
 void TreeStore::sync() {
   flush_touches();
   cas_->sync();
+}
+
+void TreeStore::commit() {
+  flush_touches();
+  cas_->commit();
 }
 
 void TreeStore::flush_touches() {

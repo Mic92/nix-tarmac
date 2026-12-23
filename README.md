@@ -58,7 +58,12 @@ Everything lives in one content-addressed packfile in
 Identical content is stored once, no matter which feature wrote it.
 Entries unused for 30 days are garbage collected automatically. If
 the cache is detected as corrupt it is wiped and everything
-regenerates on the next run.
+regenerates on the next run. Corrupt means an error that speaks of the
+cache's content: damage, or a format this build does not read. An open
+that fails for another reason (no file descriptors, no permission, a
+damage that LMDB reports as something else) leaves the cache alone and
+names its directory in the error, and removing that directory is a
+cure if the error stays.
 
 ## Eval store
 
@@ -94,7 +99,10 @@ nothing.
 Without a path, `tarmac://` uses the shared cache described above.
 Eval records survive as long as something reads them. Pass an
 explicit path like `tarmac:///var/cache/evalstore` for an isolated
-store with its own retention.
+store with its own retention. On Linux the eval store does not wait for
+the disk on a write; after an unclean shutdown, or at the next boot
+after an evaluator writing to it was killed, its cache directory starts
+empty, fetched trees in the shared cache included.
 
 ## Installation
 
