@@ -537,6 +537,11 @@ void TreeStore::sync() {
   cas_->sync();
 }
 
+void TreeStore::commit() {
+  flush_touches();
+  cas_->commit();
+}
+
 void TreeStore::flush_touches() {
   std::unordered_map<std::string, uint64_t> batch;
   {
