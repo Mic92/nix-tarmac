@@ -13,17 +13,14 @@
 #include <string>
 #include <system_error>
 
-namespace {
-
 #ifdef __APPLE__
-auto nix_store_soname(const std::string &soversion) -> std::string {
-  return "libnixstore." + soversion + ".dylib";
-}
-#else
-auto nix_store_soname(const std::string &soversion) -> std::string {
-  return "libnixstore.so." + soversion;
-}
+#include "loader_path.hh"
+
+#include <cstdint>
+#include <mach-o/dyld.h>
 #endif
+
+namespace {
 
 void warn(const std::string &message) {
   const std::string line =
@@ -31,13 +28,24 @@ void warn(const std::string &message) {
   std::fputs(line.c_str(), stderr);
 }
 
-auto host_has(const std::string &soname) -> bool {
+auto host_has(const std::string &soversion) -> bool {
+#ifdef __APPLE__
+  for (std::uint32_t i = 0; i < _dyld_image_count(); ++i) {
+    const char *image = _dyld_get_image_name(i);
+    if (image != nullptr && darwin_nix_store_matches(image, soversion)) {
+      return true;
+    }
+  }
+  return false;
+#else
+  const auto soname = "libnixstore.so." + soversion;
   void *handle = dlopen(soname.c_str(), RTLD_LAZY | RTLD_NOLOAD);
   if (handle == nullptr) {
     return false;
   }
   dlclose(handle);
   return true;
+#endif
 }
 
 auto versions_dir() -> std::filesystem::path {
@@ -55,7 +63,7 @@ auto plugin_for_running_nix() -> std::filesystem::path {
   const auto dir = versions_dir();
   std::error_code ec;
   for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
-    if (host_has(nix_store_soname(entry.path().filename().string()))) {
+    if (host_has(entry.path().filename().string())) {
       return entry.path() / ("nix-tarmac." TARMAC_MODULE_SUFFIX);
     }
   }

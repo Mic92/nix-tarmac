@@ -47,6 +47,9 @@ foreach t : ['model_test', 'corrupt_test', 'nar_test', 'crash_test', 'gc_test',
     timeout: 300)
 endforeach
 
+test('loader_test', executable('loader_test', 'tests/loader_test.cpp',
+  include_directories: 'plugin'))
+
 if fuzzing
   executable('fuzz_ingest', 'fuzz/fuzz_ingest.cc',
     link_args: ['-fsanitize=fuzzer'],
