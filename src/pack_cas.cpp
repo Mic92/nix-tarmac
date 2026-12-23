@@ -304,6 +304,7 @@ struct PackCas::Impl {
   uint64_t committed_end = 0; // pack size covered by committed index
   uint64_t end = 0;           // pack size including current batch
   uint64_t batch_bytes = 0;
+  bool dir_synced = false; // by this handle, before its first commit
 
   std::string compress_buf;
 
@@ -442,8 +443,27 @@ struct PackCas::Impl {
     }
   }
 
+  // fsync(2): a file's own sync need not put its directory entry on disk.
+  // Runs before the pack's data_sync, whose barrier on macOS then covers it
+  void sync_dir() const {
+    const int dir_fd = open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) {
+      sys_err("open " + dir);
+    }
+    const int res = fsync(dir_fd);
+    const int err = errno;
+    close(dir_fd);
+    if (res < 0) {
+      throw std::system_error(err, std::generic_category(), "fsync " + dir);
+    }
+  }
+
   void commit_batch() {
     auto mapping = current();
+    if (!dir_synced) {
+      sync_dir();
+      dir_synced = true;
+    }
     if (data_sync(mapping->pack_fd) < 0) {
       sys_err("fdatasync pack");
     }
@@ -754,6 +774,7 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
     }
     mdb_cursor_close(cursor);
     write_all(new_fd, buf);
+    impl.sync_dir();
     if (data_sync(new_fd) < 0) {
       sys_err("fdatasync new pack");
     }
