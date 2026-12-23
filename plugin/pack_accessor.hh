@@ -88,7 +88,8 @@ public:
     for (const auto &child : healing([&]() -> std::vector<TreeEntry> {
            return store_->readTree(entry->id);
          })) {
-      res.emplace(child.name, tarmac_entry_type(child.type));
+      res.emplace(nix_compat::toFilename(child.name),
+                  tarmac_entry_type(child.type));
     }
     return res;
   }
