@@ -36,9 +36,22 @@
 #define TARMAC_REGISTER_DRV_OUTPUT registerDrvOutput
 #endif
 
+// Both new in 2.37, but a month apart.
+#if __has_include(<nix/store/named-key.hh>)
+#include <nix/store/named-key.hh>
+#else
+#include <nix/store/keys.hh>
+#endif
+#if __has_include(<nix/util/filename.hh>)
+#define TARMAC_HAVE_FILENAME
+#include <nix/util/filename.hh>
+#endif
+
 namespace nix_compat {
 
 #if TARMAC_HAVE_STORE
+using PublicKeys = decltype(nix::getDefaultPublicKeys());
+
 inline auto parseDrv(const nix::StoreDirConfig &store, std::string &&text,
                      std::string_view name) -> nix::Derivation {
 #if TARMAC_NIX_AT_LEAST(2, 36)
@@ -72,6 +85,23 @@ inline auto drvReferences(const nix::Derivation &drv) -> nix::StorePathSet {
   }
   return refs;
 #endif
+}
+#endif
+
+// Directory entries are nix::Filename since 2.37, std::string before.
+#ifdef TARMAC_HAVE_FILENAME
+inline auto toFilename(const std::string &name) -> nix::Filename {
+  return nix::Filename::fromStringThrowing(name);
+}
+inline auto fromFilename(const nix::Filename &name) -> const std::string & {
+  return name.str();
+}
+#else
+inline auto toFilename(const std::string &name) -> const std::string & {
+  return name;
+}
+inline auto fromFilename(const std::string &name) -> const std::string & {
+  return name;
 }
 #endif
 

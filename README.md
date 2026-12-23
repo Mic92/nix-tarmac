@@ -125,7 +125,7 @@ or pass `--plugin-files` on the command line.
 ## Supported Nix versions
 
 Nix 2.34+. The plugin is built against all versions provided by the pinned nixpkgs of the flake.
-The loader picks the build whose libnixstore SONAME is already loaded in the process and otherwise skips with a warning.
+The loader picks the build for the version of the running Nix and otherwise skips with a warning.
 
 ## Development
 

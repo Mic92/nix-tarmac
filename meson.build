@@ -58,8 +58,7 @@ nix_store = dependency('nix-store', required: get_option('plugin'))
 nix_util = dependency('nix-util', required: get_option('plugin'))
 if nix_fetchers.found() and nix_store.found() and nix_util.found()
   nix_ver = nix_fetchers.version().split('.')
-  # Same rule Nix uses for its SONAME, so the loader can check whether the
-  # host already has exactly these libraries mapped.
+  # plugin/loader.cc cuts nix::nixVersion the same way.
   nix_soversion = nix_store.version().split('+')[0].split('pre')[0]
   compat_args = [
     '-DNIX_COMPAT_VERSION_MAJOR=' + nix_ver[0],
@@ -67,11 +66,18 @@ if nix_fetchers.found() and nix_store.found() and nix_util.found()
   ]
   module_suffix = host_machine.system() == 'darwin' ? 'dylib' : 'so'
 
+  # Headers only. The symbols come from the running Nix, linking would load a
+  # second copy of its libraries.
+  nix_headers = []
+  foreach dep : [nix_fetchers, nix_store, nix_util]
+    nix_headers += dep.partial_dependency(compile_args: true, includes: true)
+  endforeach
+
   shared_module('nix-tarmac', 'plugin/tarmac.cc', 'plugin/store.cc',
     include_directories: 'src',
     link_with: core,
     cpp_args: compat_args,
-    dependencies: [nix_fetchers, nix_store, nix_util] + core_deps,
+    dependencies: nix_headers + core_deps,
     name_prefix: '',
     name_suffix: module_suffix,
     install: true,
