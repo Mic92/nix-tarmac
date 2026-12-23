@@ -67,6 +67,10 @@
           inherit (scope) tests;
           inherit (scope) plugin-dispatcher;
         }
+        // nixpkgs.lib.optionalAttrs nixpkgs.legacyPackages.${system}.stdenv.hostPlatform.isLinux {
+          # strace
+          inherit (scope) one-cache;
+        }
       );
 
       devShells = forAllSystems (

@@ -53,10 +53,25 @@ struct Ctx {
       -> std::shared_ptr<Ctx> {
     static std::mutex mutex;
     static std::map<std::string, std::shared_ptr<Ctx>> instances;
+    static std::map<std::string, std::shared_ptr<Ctx>> stores;
     const std::scoped_lock lock(mutex);
     auto &ctx = instances[dir];
     if (!ctx) {
-      ctx = std::make_shared<Ctx>(dir);
+      // a new spelling: `stores` holds one store per resolved directory,
+      // so that tarmac://<dir>/ and the fetcher's <dir> share one. What
+      // else is at the path is replaced, as PackCas::open would
+      std::error_code err;
+      std::filesystem::create_directories(dir, err);
+      if (err) {
+        std::filesystem::remove_all(dir, err);
+        std::filesystem::create_directories(dir);
+      }
+      const std::string key = std::filesystem::canonical(dir).string();
+      auto &store = stores[key];
+      if (!store) {
+        store = std::make_shared<Ctx>(key);
+      }
+      ctx = store;
     }
     return ctx;
   }
