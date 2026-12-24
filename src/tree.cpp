@@ -27,7 +27,6 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -455,7 +454,6 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
 
   store.sync();
   res.last_modified = newest;
-  store.maybeGc();
   return res;
 }
 
@@ -524,7 +522,7 @@ void TreeStore::touchRoot(const std::string &root, bool tree) {
     return; // steady state: cache hits write nothing
   }
   const std::scoped_lock lock(touch_mutex_);
-  pending_touch_.try_emplace(key, now);
+  pending_touch_.try_emplace(key, be64(now));
 }
 
 TreeStore::~TreeStore() {
@@ -547,21 +545,19 @@ void TreeStore::sync() {
 }
 
 void TreeStore::flush_touches() {
-  std::unordered_map<std::string, uint64_t> batch;
+  std::unordered_map<std::string, std::string> batch;
   {
     const std::scoped_lock lock(touch_mutex_);
     batch.swap(pending_touch_);
   }
-  for (const auto &[key, stamp] : batch) {
-    cas_->meta_put(key, be64(stamp));
-  }
+  cas_->meta_put(batch);
 }
 
 auto TreeStore::expire_roots(std::string_view prefix, uint64_t now) -> size_t {
   std::vector<std::string> expired;
   cas_->meta_scan(prefix,
                   [&](std::string_view key, std::string_view val) -> bool {
-                    if (is_timestamp(val) && now - rbe64(val) >= ttl_ns_) {
+                    if (is_timestamp(val) && rbe64(val) + ttl_ns_ <= now) {
                       expired.emplace_back(key);
                     }
                     return true;
@@ -572,8 +568,7 @@ auto TreeStore::expire_roots(std::string_view prefix, uint64_t now) -> size_t {
   return expired.size();
 }
 
-void TreeStore::mark_live(const std::string &root,
-                          std::unordered_set<std::string> &live) {
+void TreeStore::mark_live(const std::string &root, PackCas::HashSet &live) {
   std::vector<std::string> pending;
   if (live.insert(root).second) {
     pending.push_back(root);
@@ -598,10 +593,14 @@ void TreeStore::maybeGc() {
     return;
   }
   cas_->meta_put("lastgc", be64(now));
+  cas_->compact([&] -> std::optional<PackCas::HashSet> { return mark(now); });
+}
+
+auto TreeStore::mark(uint64_t now) -> std::optional<PackCas::HashSet> {
   if (expire_roots("R", now) + expire_roots("B", now) == 0) {
-    return;
+    return std::nullopt;
   }
-  std::unordered_set<std::string> live;
+  PackCas::HashSet live;
   std::vector<std::string> broken;
   cas_->meta_scan("R", [&](std::string_view key, std::string_view) -> bool {
     const std::string root(key.substr(1));
@@ -619,9 +618,7 @@ void TreeStore::maybeGc() {
     live.insert(std::string(key.substr(1)));
     return true;
   });
-  cas_->compact([&](std::string_view hash) -> bool {
-    return live.contains(std::string(hash));
-  });
+  return live;
 }
 
 auto TreeStore::roots_info() -> std::vector<TreeStore::RootInfo> {

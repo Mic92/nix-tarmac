@@ -4,9 +4,12 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 
 auto blake3_hash(std::string_view data) -> std::string;
 
@@ -44,10 +47,16 @@ public:
   void sync();
 
   auto pack_size() -> uint64_t;
-  void compact(const std::function<bool(std::string_view)> &live);
+  using HashSet = std::unordered_set<std::string>;
+  // Keeps only the blobs that mark returns, or changes nothing if it returns
+  // nullopt or throws. mark runs in the batch that sweeps, so no other
+  // process can store a root in between.
+  void compact(const std::function<std::optional<HashSet>()> &mark);
 
   // separate dbi; writes join an open batch
   void meta_put(std::string_view key, std::string_view val);
+  // one txn for all records: outside a batch, each txn is a flush
+  void meta_put(const std::unordered_map<std::string, std::string> &records);
   [[nodiscard]] auto meta_get(std::string_view key, std::string &out) -> bool;
   void meta_del(std::string_view key);
   void meta_scan(
