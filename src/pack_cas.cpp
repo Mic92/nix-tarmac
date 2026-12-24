@@ -52,7 +52,6 @@ auto data_sync(int fd) -> int {
 
 constexpr size_t kMapSize = 1UL << 40;
 constexpr size_t kIndexMapSize = 32UL << 30;
-constexpr uint64_t kAutoSyncBytes = 256UL << 20;
 constexpr size_t kCompactChunk = 4UL << 20;
 constexpr size_t kHashLen = 32;
 constexpr unsigned kNumDbs = 2;
@@ -286,6 +285,7 @@ struct PackCas::Impl {
   MDB_dbi blobs{};
   MDB_dbi meta{};
   int lock_fd = -1;
+  int dir_fd = -1;
 
   std::mutex map_mu;
   std::shared_ptr<Mapping> cur;
@@ -303,7 +303,7 @@ struct PackCas::Impl {
   }
   uint64_t committed_end = 0; // pack size covered by committed index
   uint64_t end = 0;           // pack size including current batch
-  uint64_t batch_bytes = 0;
+  bool dir_synced = false;    // by this handle, before its first commit
 
   std::string compress_buf;
 
@@ -320,6 +320,9 @@ struct PackCas::Impl {
     cur.reset();
     if (lock_fd >= 0) {
       close(lock_fd);
+    }
+    if (dir_fd >= 0) {
+      close(dir_fd);
     }
     if (env != nullptr) {
       mdb_env_close(env);
@@ -431,7 +434,6 @@ struct PackCas::Impl {
       auto mapping = mapping_for(read_gen(wtxn), true);
       end = committed_end = mapping->file_size();
       mapping->size = end;
-      batch_bytes = 0;
     } catch (...) {
       if (wtxn != nullptr) {
         mdb_txn_abort(wtxn);
@@ -442,14 +444,30 @@ struct PackCas::Impl {
     }
   }
 
+  // a file's own sync need not put its directory entry on disk
+  void sync_dir() const {
+    if (fsync(dir_fd) < 0) {
+      sys_err("fsync " + dir);
+    }
+  }
+
+  // ends the batch even when it throws
   void commit_batch() {
     auto mapping = current();
-    if (data_sync(mapping->pack_fd) < 0) {
-      sys_err("fdatasync pack");
+    try {
+      if (!dir_synced) {
+        sync_dir();
+        dir_synced = true;
+      }
+      if (data_sync(mapping->pack_fd) < 0) {
+        sys_err("fdatasync pack");
+      }
+      // LMDB frees the txn even when the commit fails
+      mdb_check(mdb_txn_commit(std::exchange(wtxn, nullptr)), "txn_commit");
+    } catch (...) {
+      abort_batch();
+      throw;
     }
-    mdb_check(mdb_txn_commit(wtxn), "txn_commit");
-    wtxn = nullptr;
-    mdb_check(mdb_env_sync(env, 1), "env_sync");
     committed_end = end;
     mapping->size = end;
     unlock_writer();
@@ -566,6 +584,10 @@ auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
   auto impl = std::make_unique<Impl>();
   impl->dir = dir;
   std::filesystem::create_directories(dir);
+  impl->dir_fd = open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (impl->dir_fd < 0) {
+    sys_err("open " + dir);
+  }
   const std::string idx_dir = dir + "/index";
   if (mkdir(idx_dir.c_str(), kDirMode) < 0 && errno != EEXIST) {
     sys_err("mkdir " + idx_dir);
@@ -643,10 +665,6 @@ auto PackCas::put(std::string_view data) -> std::string {
   mdb_check(mdb_put(impl.wtxn, impl.blobs, &key, &val, MDB_NOOVERWRITE),
             "mdb_put");
   impl.end += stored.size();
-  impl.batch_bytes += stored.size();
-  if (impl.batch_bytes >= kAutoSyncBytes) {
-    sync();
-  }
   return hash;
 }
 
@@ -699,10 +717,26 @@ auto PackCas::has(std::string_view hash) -> bool {
   return impl_->lookup(hash, entry, nullptr);
 }
 
+void PackCas::batch(const std::function<void()> &fill) {
+  auto &impl = *impl_;
+  try {
+    fill();
+    if (impl.batch_txn() != nullptr) {
+      impl.commit_batch();
+    }
+  } catch (...) {
+    if (impl.batch_txn() != nullptr) {
+      impl.abort_batch();
+    }
+    throw;
+  }
+}
+
 void PackCas::sync() {
   if (impl_->wtxn != nullptr) {
     impl_->commit_batch();
   }
+  mdb_check(mdb_env_sync(impl_->env, 1), "env_sync");
 }
 
 auto PackCas::pack_size() -> uint64_t { return impl_->current()->file_size(); }
@@ -754,6 +788,7 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
     }
     mdb_cursor_close(cursor);
     write_all(new_fd, buf);
+    impl.sync_dir();
     if (data_sync(new_fd) < 0) {
       sys_err("fdatasync new pack");
     }
@@ -767,10 +802,10 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
     }
     impl.write_gen(txn.get(), gen + 1);
     txn.commit();
+    close(new_fd);
+    new_fd = -1; // the index names the new pack now: keep it from here on
     mdb_check(mdb_env_sync(impl.env, 1), "env_sync");
 
-    close(new_fd);
-    new_fd = -1;
     unlink(impl.pack_path(gen).c_str());
     impl.mapping_for(gen + 1, true);
     impl.committed_end = impl.end = new_off;

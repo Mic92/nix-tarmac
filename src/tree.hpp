@@ -61,6 +61,7 @@ public:
     return cas_->size(blob_id, out);
   }
   auto hasTree(const std::string &tree_id) -> bool;
+  void batch(const std::function<void()> &fill); // see PackCas::batch()
   void sync();
   auto cas() -> PackCas & { return *cas_; }
 
