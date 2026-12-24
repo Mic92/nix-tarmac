@@ -77,15 +77,21 @@ struct PathRecord {
   }
 
   static auto decode(std::string_view data) -> PathRecord {
-    const auto json = nlohmann::json::parse(data);
-    PathRecord rec;
-    rec.root_type = json.at("t").get<std::string>().at(0);
-    rec.root_id = from_hex(json.at("root").get<std::string>());
-    rec.nar_hash = json.at("narHash").get<std::string>();
-    rec.nar_size = json.at("narSize").get<uint64_t>();
-    rec.ca = json.at("ca").get<std::string>();
-    rec.refs = json.at("refs").get<std::vector<std::string>>();
-    return rec;
+    try {
+      const auto json = nlohmann::json::parse(data);
+      PathRecord rec;
+      rec.root_type = json.at("t").get<std::string>().at(0);
+      rec.root_id = from_hex(json.at("root").get<std::string>());
+      rec.nar_hash = json.at("narHash").get<std::string>();
+      rec.nar_size = json.at("narSize").get<uint64_t>();
+      rec.ca = json.at("ca").get<std::string>();
+      rec.refs = json.at("refs").get<std::vector<std::string>>();
+      return rec;
+    } catch (const std::bad_alloc &) {
+      throw;
+    } catch (const std::exception &err) {
+      throw CorruptError(std::string("path record: ") + err.what());
+    }
   }
 };
 
@@ -146,8 +152,8 @@ auto drvAccessor(std::string text) -> nix::ref<nix::MemorySourceAccessor> {
 // accessor for store objects whose root is a single file or symlink
 class BlobAccessor : public nix::SourceAccessor {
 public:
-  BlobAccessor(TreeStore &tree, char type, std::string id)
-      : tree_(&tree), type_(type), id_(std::move(id)) {}
+  BlobAccessor(Ctx &ctx, char type, std::string id)
+      : ctx_(&ctx), type_(type), id_(std::move(id)) {}
 
   void anchor() override {}
 
@@ -158,7 +164,8 @@ public:
     }
     std::string scratch;
     std::string_view contents;
-    if (!tree_->readBlobView(id_, scratch, contents)) {
+    if (!ctx_->healing(
+            [&] { return ctx_->store.readBlobView(id_, scratch, contents); })) {
       throw nix::Error("missing blob for '%s'", path);
     }
     sizeCallback(contents.size());
@@ -178,7 +185,7 @@ public:
     if (info.type == tRegular) {
       info.isExecutable = type_ == 'x';
       uint64_t size = 0;
-      if (tree_->blobSize(id_, size)) {
+      if (ctx_->healing([&] { return ctx_->store.blobSize(id_, size); })) {
         info.fileSize = size;
       }
     }
@@ -193,11 +200,11 @@ public:
     if (!path.isRoot() || type_ != 's') {
       throw nix::Error("path '%s' is not a symlink", path);
     }
-    return tree_->readBlob(id_);
+    return ctx_->healing(id_, [&] { return ctx_->store.readBlob(id_); });
   }
 
 private:
-  TreeStore *tree_;
+  Ctx *ctx_;
   char type_;
   std::string id_;
 };
@@ -293,37 +300,42 @@ struct TarmacStore : nix::Store {
 
   // GC may have collected the record's objects, drop it then
   auto pathRecord(const nix::StorePath &path) -> std::optional<PathRecord> {
-    auto raw = metaGet(kPathPrefix, path);
-    if (!raw) {
-      return std::nullopt;
-    }
-    auto rec = PathRecord::decode(*raw);
-    if (!state->store.cas().has(rec.root_id)) {
-      state->store.cas().meta_del(metaKey(kPathPrefix, path));
-      return std::nullopt;
-    }
-    state->store.touchRoot(rec.root_id, rec.root_type == 'd');
-    return rec;
+    return state->healing([&]() -> std::optional<PathRecord> {
+      auto raw = metaGet(kPathPrefix, path);
+      if (!raw) {
+        return std::nullopt;
+      }
+      auto rec = PathRecord::decode(*raw);
+      if (!state->store.cas().has(rec.root_id)) {
+        state->store.cas().meta_del(metaKey(kPathPrefix, path));
+        return std::nullopt;
+      }
+      state->store.touchRoot(rec.root_id, rec.root_type == 'd');
+      return rec;
+    });
   }
 
   // nullopt, and the record dropped, when GC collected the blob
   auto drvBlob(const nix::StorePath &path) -> std::optional<std::string> {
-    auto id = metaGet(kDrvPrefix, path);
-    if (!id) {
-      return std::nullopt;
-    }
-    if (!state->store.cas().has(*id)) {
-      state->store.cas().meta_del(metaKey(kDrvPrefix, path));
-      return std::nullopt;
-    }
-    state->store.touchRoot(*id, false);
-    return id;
+    return state->healing([&]() -> std::optional<std::string> {
+      auto id = metaGet(kDrvPrefix, path);
+      if (!id) {
+        return std::nullopt;
+      }
+      if (!state->store.cas().has(*id)) {
+        state->store.cas().meta_del(metaKey(kDrvPrefix, path));
+        return std::nullopt;
+      }
+      state->store.touchRoot(*id, false);
+      return id;
+    });
   }
 
   auto drvText(const nix::StorePath &path) -> std::optional<std::string> {
     auto id = drvBlob(path);
     std::string text;
-    if (!id || !state->store.cas().get(*id, text)) {
+    if (!id ||
+        !state->healing([&] { return state->store.cas().get(*id, text); })) {
       return std::nullopt;
     }
     return text;
@@ -417,11 +429,13 @@ struct TarmacStore : nix::Store {
     for (const auto prefix : {kPathPrefix, kDrvPrefix}) {
       std::string scan(prefix);
       scan += hashPart;
-      state->store.cas().meta_scan(
-          scan, [&](std::string_view key, std::string_view /*val*/) {
-            res = nix::StorePath{key.substr(prefix.size())};
-            return false;
-          });
+      state->healing([&] {
+        state->store.cas().meta_scan(
+            scan, [&](std::string_view key, std::string_view /*val*/) {
+              res = nix::StorePath{key.substr(prefix.size())};
+              return false;
+            });
+      });
       if (res) {
         break;
       }
@@ -447,10 +461,12 @@ struct TarmacStore : nix::Store {
       rec.refs.emplace_back(ref.to_string());
     }
     // one batch per object, the writer flock blocks other eval workers
-    state->store.batch([&] {
-      std::tie(rec.root_type, rec.root_id) = ingest(state->store, file);
-      state->store.registerRoot(rec.root_id, rec.root_type == 'd');
-      metaPut(kPathPrefix, info.path, rec.encode());
+    state->healing([&] {
+      state->store.batch([&] {
+        std::tie(rec.root_type, rec.root_id) = ingest(state->store, file);
+        state->store.registerRoot(rec.root_id, rec.root_type == 'd');
+        metaPut(kPathPrefix, info.path, rec.encode());
+      });
     });
   }
 
@@ -511,10 +527,12 @@ struct TarmacStore : nix::Store {
     auto drvPath = nix::computeStorePath(*this, drv);
     if (!drvText(drvPath)) {
       const std::scoped_lock lock(state->mutex);
-      state->store.batch([&] {
-        const auto id = state->store.putBlob(unparseDrv(*this, drv));
-        state->store.registerRoot(id, false);
-        metaPut(kDrvPrefix, drvPath, id);
+      state->healing([&] {
+        state->store.batch([&] {
+          const auto id = state->store.putBlob(unparseDrv(*this, drv));
+          state->store.registerRoot(id, false);
+          metaPut(kDrvPrefix, drvPath, id);
+        });
       });
     }
     return drvPath;
@@ -561,10 +579,9 @@ struct TarmacStore : nix::Store {
       return nullptr;
     }
     if (rec->root_type == 'd') {
-      return std::make_shared<PackAccessor>(state->store, rec->root_id);
+      return std::make_shared<PackAccessor>(*state, rec->root_id);
     }
-    return std::make_shared<BlobAccessor>(state->store, rec->root_type,
-                                          rec->root_id);
+    return std::make_shared<BlobAccessor>(*state, rec->root_type, rec->root_id);
   }
 
   auto getFSAccessor(const nix::StorePath &path, bool /*requireValidPath*/)

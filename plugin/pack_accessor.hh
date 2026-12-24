@@ -3,15 +3,14 @@
 #ifndef NIX_TARMAC_PACK_ACCESSOR_HH
 #define NIX_TARMAC_PACK_ACCESSOR_HH
 
+#include "ctx.hh"
 #include "nix_compat.hh"
-#include "pack_cas.hpp"
 #include "tree.hpp"
 
 #include <nix/util/canon-path.hh>
 #include <nix/util/error.hh>
 #include <nix/util/source-accessor.hh>
 
-#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -31,11 +30,8 @@ inline auto tarmac_entry_type(char type) -> nix::SourceAccessor::Type {
 
 class PackAccessor : public nix::SourceAccessor {
 public:
-  using CorruptHook = std::function<void()>;
-
-  PackAccessor(TreeStore &store, std::string root, CorruptHook on_corrupt = {})
-      : store_(&store), root_(std::move(root)), walker_(store),
-        on_corrupt_(std::move(on_corrupt)) {
+  PackAccessor(Ctx &ctx, std::string root)
+      : ctx_(&ctx), root_(std::move(root)), walker_(ctx.store) {
     fingerprint = "tarmac:" + to_hex(root_);
   }
 
@@ -49,11 +45,11 @@ public:
     }
     std::string scratch;
     std::string_view contents;
-    if (!healing([&]() -> bool {
-          return store_->readBlobView(entry->id, scratch, contents);
-        })) {
-      throw nix::Error("missing blob for '%s'", path);
-    }
+    ctx_->healing(root_, [&]() -> void {
+      if (!ctx_->store.readBlobView(entry->id, scratch, contents)) {
+        throw CorruptError("missing blob");
+      }
+    });
     sizeCallback(contents.size());
     sink(contents);
   }
@@ -72,7 +68,9 @@ public:
     if (info.type == tRegular) {
       info.isExecutable = entry->type == 'x';
       uint64_t size = 0;
-      if (store_->blobSize(entry->id, size)) {
+      if (ctx_->healing(root_, [&]() -> bool {
+            return ctx_->store.blobSize(entry->id, size);
+          })) {
         info.fileSize = size;
       }
     }
@@ -85,9 +83,9 @@ public:
       throw nix::Error("path '%s' is not a directory", path);
     }
     DirEntries res;
-    for (const auto &child : healing([&]() -> std::vector<TreeEntry> {
-           return store_->readTree(entry->id);
-         })) {
+    const auto children =
+        ctx_->healing(root_, [&] { return ctx_->store.readTree(entry->id); });
+    for (const auto &child : children) {
       res.emplace(nix_compat::toFilename(child.name),
                   tarmac_entry_type(child.type));
     }
@@ -99,24 +97,14 @@ public:
     if (!entry || entry->type != 's') {
       throw nix::Error("path '%s' is not a symlink", path);
     }
-    return healing(
-        [&]() -> std::string { return store_->readBlob(entry->id); });
+    return ctx_->healing(root_, [&]() -> std::string {
+      return ctx_->store.readBlob(entry->id);
+    });
   }
 
 private:
-  template <typename Func> auto healing(Func func) -> decltype(func()) {
-    try {
-      return func();
-    } catch (const CorruptError &err) {
-      if (on_corrupt_) {
-        on_corrupt_();
-      }
-      throw nix::Error("tarmac cache is corrupt (%s)", err.what());
-    }
-  }
-
   auto find(const nix::CanonPath &path) -> std::optional<TreeEntry> {
-    return healing([&]() -> std::optional<TreeEntry> {
+    return ctx_->healing(root_, [&]() -> std::optional<TreeEntry> {
       const std::scoped_lock lock(mutex_);
       TreeEntry entry;
       if (!walker_.lookup(root_, path.rel(), entry)) {
@@ -126,10 +114,9 @@ private:
     });
   }
 
-  TreeStore *store_;
+  Ctx *ctx_;
   std::string root_;
   TreeWalker walker_;
-  CorruptHook on_corrupt_;
   std::mutex mutex_; // TreeWalker cache is not thread-safe
 };
 

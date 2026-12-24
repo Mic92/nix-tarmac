@@ -593,7 +593,7 @@ struct PackCas::Impl {
   auto lookup(std::string_view hash, IndexEntry &entry, uint64_t *gen_out) const
       -> bool {
     if (hash.size() != kHashLen) {
-      throw std::invalid_argument("bad hash length");
+      throw CorruptError("bad id length");
     }
     const ReadTxn txn(env, batch_txn());
     if (gen_out != nullptr) {
@@ -813,6 +813,7 @@ auto PackCas::get(std::string_view hash, std::string &out) -> bool {
   if (!impl_->locate(hash, entry, mapping)) {
     return false;
   }
+  (void)mapping->view(entry.off, entry.len); // throws if the pack is shorter
   if (!entry.compressed()) {
     out.resize(entry.len);
     pread_all(mapping->pack_fd, out, entry.off);

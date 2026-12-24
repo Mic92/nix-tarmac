@@ -52,16 +52,6 @@ namespace {
 
 constexpr size_t kDownloadChunk = 1 << 16;
 
-template <typename Func> auto healing(Func func) {
-  try {
-    return func();
-  } catch (const CorruptError &err) {
-    Ctx::get()->poison();
-    throw nix::Error("tarmac cache is corrupt (%s); it resets on the next run",
-                     err.what());
-  }
-}
-
 // libarchive read callback over a Nix Source
 class SourceReader {
 public:
@@ -277,7 +267,7 @@ struct FastTarballInputScheme : nix::fetchers::InputScheme {
     if (cached && !cached->expired) {
       info = cached->value;
     } else {
-      info = healing([&] { return download(settings, url, cached); });
+      info = ctx.healing([&] { return download(settings, url, cached); });
       settings.getCache()->upsert(key, info);
     }
 
@@ -309,9 +299,8 @@ struct FastTarballInputScheme : nix::fetchers::InputScheme {
                                  nix::fetchers::getStrAttr(info, "narHash"));
 
     std::string root = from_hex(nix::fetchers::getStrAttr(info, "root"));
-    ctx.store.touchRoot(root);
-    auto accessor = nix::make_ref<PackAccessor>(ctx.store, std::move(root),
-                                                [] { Ctx::get()->poison(); });
+    ctx.healing([&] { ctx.store.touchRoot(root); });
+    auto accessor = nix::make_ref<PackAccessor>(ctx, std::move(root));
     accessor->setPathDisplay("«" + input.to_string() + "»");
     return {accessor, input};
   }
