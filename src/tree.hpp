@@ -99,10 +99,15 @@ struct IngestResult {
   int64_t last_modified = 0;
 };
 
-// consumes and frees the archive; caller opened it (file, memory, stream)
-auto ingest_archive(TreeStore &store, struct archive *arc) -> IngestResult;
-auto ingest_tarball_file(TreeStore &store, const std::string &path)
-    -> IngestResult;
+// consumes and frees the archive; caller opened it (file, memory, stream).
+// before_write runs once the input has ended: writers of one PackCas must
+// be serialized from there on.
+auto ingest_archive(
+    TreeStore &store, struct archive *arc,
+    const std::function<void()> &before_write = [] {}) -> IngestResult;
+auto ingest_tarball_file(
+    TreeStore &store, const std::string &path,
+    const std::function<void()> &before_write = [] {}) -> IngestResult;
 
 class TreeWalker {
 public:

@@ -419,7 +419,8 @@ auto TreeStore::hasTree(const std::string &tree_id) -> bool {
   return cas_->has(tree_id);
 }
 
-auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
+auto ingest_archive(TreeStore &store, archive *arc,
+                    const std::function<void()> &before_write) -> IngestResult {
   const ArchivePtr guard(arc, archive_read_free);
   const auto staging = store.cas().new_staging();
   ItemQueue queue;
@@ -450,6 +451,7 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
   }
 
   // from here on nothing waits for the input
+  before_write();
   store.batch([&] -> void {
     store.cas().take_in(*staging);
     res.root = flush_tree(store, root);
@@ -460,7 +462,8 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
   return res;
 }
 
-auto ingest_tarball_file(TreeStore &store, const std::string &path)
+auto ingest_tarball_file(TreeStore &store, const std::string &path,
+                         const std::function<void()> &before_write)
     -> IngestResult {
   ArchivePtr arc(archive_read_new(), archive_read_free);
   archive_read_support_filter_all(arc.get());
@@ -469,7 +472,7 @@ auto ingest_tarball_file(TreeStore &store, const std::string &path)
       ARCHIVE_OK) {
     throw std::runtime_error(path + ": " + archive_err(arc.get()));
   }
-  return ingest_archive(store, arc.release());
+  return ingest_archive(store, arc.release(), before_write);
 }
 
 // GC: roots idle past the TTL are dropped, then mark-and-sweep compaction

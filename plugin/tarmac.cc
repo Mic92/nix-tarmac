@@ -38,6 +38,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -130,14 +131,16 @@ auto open_archive(SourceReader &reader, const std::string &url)
 
 // Like the builtin, a zip is written to a file first: libarchive only reads
 // its central directory, and so its modes and symlinks, when it can seek.
-auto ingest_zip(TreeStore &store, nix::Source &source) -> IngestResult {
+auto ingest_zip(TreeStore &store, nix::Source &source,
+                const std::function<void()> &before_write) -> IngestResult {
   auto [fd, path] = nix::createTempFile("nix-zipfile");
   const nix::AutoDelete cleanup{path};
   {
     nix::FdSink sink(fd.get());
     source.drainInto(sink);
   }
-  return ingest_tarball_file(store, std::filesystem::path(path).string());
+  return ingest_tarball_file(store, std::filesystem::path(path).string(),
+                             before_write);
 }
 
 struct FastTarballInputScheme : nix::fetchers::InputScheme {
@@ -335,14 +338,17 @@ private:
           });
     });
 
-    const std::scoped_lock lock(ctx.mutex);
+    // other threads may write while this one downloads
+    std::unique_lock lock(ctx.mutex, std::defer_lock);
+    const auto before_write = [&] -> void { lock.lock(); };
     IngestResult ingest;
     if (is_zip(url)) {
-      ingest = ingest_zip(ctx.store, *source);
+      ingest = ingest_zip(ctx.store, *source, before_write);
     } else {
       SourceReader reader(*source);
       try {
-        ingest = ingest_archive(ctx.store, open_archive(reader, url));
+        ingest =
+            ingest_archive(ctx.store, open_archive(reader, url), before_write);
       } catch (...) {
         reader.rethrowError();
         throw;
