@@ -302,13 +302,13 @@ struct PackCas::Impl {
 
   // writer state, valid while the flock is held. LMDB txns are bound
   // to one thread, so only the opener may join the batch.
-  MDB_txn *wtxn = nullptr;
-  std::thread::id writer_thread;
+  // Written owner first, read txn first: who sees a txn sees its owner.
+  std::atomic<MDB_txn *> wtxn = nullptr;
+  std::atomic<std::thread::id> writer_thread;
 
   [[nodiscard]] auto batch_txn() const -> MDB_txn * {
-    return (wtxn != nullptr && writer_thread == std::this_thread::get_id())
-               ? wtxn
-               : nullptr;
+    MDB_txn *txn = wtxn;
+    return writer_thread == std::this_thread::get_id() ? txn : nullptr;
   }
   uint64_t committed_end = 0; // pack size covered by committed index
   uint64_t end = 0;           // pack size including current batch
@@ -438,9 +438,11 @@ struct PackCas::Impl {
   void begin_batch() {
     lock_writer();
     try {
-      begin_write(env, &wtxn);
+      MDB_txn *txn = nullptr;
+      begin_write(env, &txn);
       writer_thread = std::this_thread::get_id();
-      auto mapping = mapping_for(read_gen(wtxn), true);
+      wtxn = txn;
+      auto mapping = mapping_for(read_gen(txn), true);
       end = committed_end = mapping->file_size();
       mapping->size = end;
     } catch (...) {
@@ -472,7 +474,7 @@ struct PackCas::Impl {
         sys_err("fdatasync pack");
       }
       // LMDB frees the txn even when the commit fails
-      mdb_check(mdb_txn_commit(std::exchange(wtxn, nullptr)), "txn_commit");
+      mdb_check(mdb_txn_commit(wtxn.exchange(nullptr)), "txn_commit");
     } catch (...) {
       abort_batch();
       throw;
@@ -824,7 +826,7 @@ void PackCas::compact(const std::function<std::optional<HashSet>()> &mark) {
     }
     impl.write_gen(txn, gen + 1);
     // LMDB frees the txn even when the commit fails
-    mdb_check(mdb_txn_commit(std::exchange(impl.wtxn, nullptr)), "txn_commit");
+    mdb_check(mdb_txn_commit(impl.wtxn.exchange(nullptr)), "txn_commit");
     close(new_fd);
     new_fd = -1; // the index names the new pack now: keep it from here on
     mdb_check(mdb_env_sync(impl.env, 1), "env_sync");
@@ -839,7 +841,7 @@ void PackCas::compact(const std::function<std::optional<HashSet>()> &mark) {
       unlink(new_path.c_str());
     }
     // not abort_batch(): the sweep appends to no pack, so there is none to cut
-    mdb_txn_abort(std::exchange(impl.wtxn, nullptr));
+    mdb_txn_abort(impl.wtxn.exchange(nullptr));
     impl.unlock_writer();
     throw;
   }
