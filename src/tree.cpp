@@ -638,9 +638,9 @@ auto TreeStore::roots_info() -> std::vector<TreeStore::RootInfo> {
 
 auto TreeWalker::tree(const std::string &tree_id)
     -> const std::vector<TreeEntry> & {
-  auto [slot, inserted] = cache_.try_emplace(tree_id);
-  if (inserted) {
-    slot->second = store_->readTree(tree_id);
+  auto slot = cache_.find(tree_id);
+  if (slot == cache_.end()) {
+    slot = cache_.emplace(tree_id, store_->readTree(tree_id)).first;
   }
   return slot->second;
 }
