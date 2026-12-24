@@ -573,19 +573,26 @@ auto TreeStore::expire_roots(std::string_view prefix, uint64_t now) -> size_t {
 }
 
 void TreeStore::mark_live(const std::string &root, PackCas::HashSet &live) {
-  std::vector<std::string> pending;
-  if (live.insert(root).second) {
-    pending.push_back(root);
-  }
+  PackCas::HashSet tree; // joins live only when all of it was read
+  std::vector<std::string> pending{root};
   while (!pending.empty()) {
-    const std::string tree_id = std::move(pending.back());
+    const std::string id = std::move(pending.back());
     pending.pop_back();
-    for (auto &entry : readTree(tree_id)) {
-      if (live.insert(entry.id).second && entry.type == 'd') {
+    // A file can have the bytes of a directory, and so its id. Only 'd' + id
+    // says that the directory was followed.
+    if (live.contains('d' + id) || !tree.insert('d' + id).second) {
+      continue;
+    }
+    tree.insert(id);
+    for (auto &entry : readTree(id)) {
+      if (entry.type == 'd') {
         pending.push_back(std::move(entry.id));
+      } else {
+        tree.insert(std::move(entry.id));
       }
     }
   }
+  live.merge(tree);
 }
 
 void TreeStore::maybeGc() {
