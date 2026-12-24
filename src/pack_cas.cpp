@@ -52,7 +52,6 @@ auto data_sync(int fd) -> int {
 
 constexpr size_t kMapSize = 1UL << 40;
 constexpr size_t kIndexMapSize = 32UL << 30;
-constexpr uint64_t kAutoSyncBytes = 256UL << 20;
 constexpr size_t kCompactChunk = 4UL << 20;
 constexpr size_t kHashLen = 32;
 constexpr unsigned kNumDbs = 2;
@@ -303,7 +302,6 @@ struct PackCas::Impl {
   }
   uint64_t committed_end = 0; // pack size covered by committed index
   uint64_t end = 0;           // pack size including current batch
-  uint64_t batch_bytes = 0;
 
   std::string compress_buf;
 
@@ -431,7 +429,6 @@ struct PackCas::Impl {
       auto mapping = mapping_for(read_gen(wtxn), true);
       end = committed_end = mapping->file_size();
       mapping->size = end;
-      batch_bytes = 0;
     } catch (...) {
       if (wtxn != nullptr) {
         mdb_txn_abort(wtxn);
@@ -643,10 +640,6 @@ auto PackCas::put(std::string_view data) -> std::string {
   mdb_check(mdb_put(impl.wtxn, impl.blobs, &key, &val, MDB_NOOVERWRITE),
             "mdb_put");
   impl.end += stored.size();
-  impl.batch_bytes += stored.size();
-  if (impl.batch_bytes >= kAutoSyncBytes) {
-    sync();
-  }
   return hash;
 }
 
