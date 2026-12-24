@@ -5,6 +5,8 @@
   fetchFromGitHub,
   nixVersions,
   symlinkJoin,
+  # releasePlugins of an older nixpkgs, preferred for the Nix versions in it.
+  stablePlugins ? [ ],
 }:
 lib.makeScope newScope (
   self:
@@ -43,22 +45,26 @@ lib.makeScope newScope (
       inherit (nixVersions.latest.libs) nix-fetchers nix-store nix-util;
     };
 
-    versionPlugins = lib.listToAttrs (
-      map (
-        version:
-        lib.nameValuePair "plugin-${version}" (
-          (self.callPackage ./package.nix {
-            inherit ((nixFor version).libs) nix-fetchers nix-store nix-util;
-          }).overrideAttrs
-            (old: {
-              # tests/e2e.sh runs the plugin under exactly this nix
-              passthru = (old.passthru or { }) // {
-                nix = nixFor version;
-              };
-            })
-        )
-      ) (supportedNixVersions ++ [ "git" ])
-    );
+    pluginsFor =
+      versions:
+      lib.listToAttrs (
+        map (
+          version:
+          lib.nameValuePair "plugin-${version}" (
+            (self.callPackage ./package.nix {
+              inherit ((nixFor version).libs) nix-fetchers nix-store nix-util;
+            }).overrideAttrs
+              (old: {
+                # tests/e2e.sh runs the plugin under exactly this nix
+                passthru = (old.passthru or { }) // {
+                  nix = nixFor version;
+                };
+              })
+          )
+        ) versions
+      );
+    releasePlugins = self.pluginsFor supportedNixVersions;
+    versionPlugins = self.releasePlugins // self.pluginsFor [ "git" ];
 
     # The loader dlopen()s the build matching the running Nix version.
     # extraPlugins come first so exact-match builds win over nixpkgs ones.
@@ -68,6 +74,7 @@ lib.makeScope newScope (
         name = "nix-tarmac-dispatcher";
         paths =
           extraPlugins
+          ++ stablePlugins
           ++ [ self.default ]
           ++ map (version: self.versionPlugins."plugin-${version}") (supportedNixVersions ++ [ "git" ]);
         # dladdr() resolves symlinks, so the loader must be a real file here
