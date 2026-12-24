@@ -60,7 +60,10 @@ public:
   auto blobSize(const std::string &blob_id, uint64_t &out) -> bool {
     return cas_->size(blob_id, out);
   }
-  auto hasTree(const std::string &tree_id) -> bool;
+  // Asks for the root's record: it is written only when all of the tree is
+  // stored, and is swept together with it. An id alone does not say so, since a
+  // file can have the bytes of a directory.
+  auto hasTree(const std::string &root) -> bool;
   void batch(const std::function<void()> &fill); // see PackCas::batch()
   void sync();
   auto cas() -> PackCas & { return *cas_; }

@@ -996,10 +996,16 @@ void PackCas::compact(const std::function<std::optional<HashSet>()> &mark) {
 }
 
 void PackCas::meta_put(std::string_view key, std::string_view val) {
-  meta_put({{std::string(key), std::string(val)}});
+  auto &impl = *impl_;
+  const auto lock = impl.lock_lone_write();
+  WriteTxn txn(impl.env, impl.batch_txn());
+  MDB_val mkey = to_val(key);
+  MDB_val mval = to_val(val);
+  mdb_check(mdb_put(txn.get(), impl.meta, &mkey, &mval, 0), "mdb_put meta");
+  impl.check_flush(txn.commit(), "txn_commit");
 }
 
-void PackCas::meta_put(
+void PackCas::meta_renew(
     const std::unordered_map<std::string, std::string> &records) {
   if (records.empty()) {
     return;
@@ -1009,7 +1015,13 @@ void PackCas::meta_put(
   WriteTxn txn(impl.env, impl.batch_txn());
   for (const auto &[key, val] : records) {
     MDB_val mkey = to_val(key);
-    MDB_val mval = to_val(val);
+    MDB_val mval;
+    const int res = mdb_get(txn.get(), impl.meta, &mkey, &mval);
+    if (res == MDB_NOTFOUND) {
+      continue;
+    }
+    mdb_check(res, "mdb_get meta");
+    mval = to_val(val);
     mdb_check(mdb_put(txn.get(), impl.meta, &mkey, &mval, 0), "mdb_put meta");
   }
   impl.check_flush(txn.commit(), "txn_commit");

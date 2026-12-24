@@ -419,10 +419,6 @@ auto TreeStore::readBlob(const std::string &blob_id) -> std::string {
   return out;
 }
 
-auto TreeStore::hasTree(const std::string &tree_id) -> bool {
-  return cas_->has(tree_id);
-}
-
 auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
   const ArchivePtr guard(arc, archive_read_free);
   ItemQueue queue;
@@ -515,6 +511,11 @@ void TreeStore::registerRoot(const std::string &root, bool tree) {
   cas_->meta_put(root_key(root, tree), be64(now_ns()));
 }
 
+auto TreeStore::hasTree(const std::string &root) -> bool {
+  std::string stamp;
+  return cas_->meta_get(root_key(root, true), stamp);
+}
+
 void TreeStore::touchRoot(const std::string &root, bool tree) {
   const std::string key = root_key(root, tree);
   std::string stamp;
@@ -554,7 +555,7 @@ void TreeStore::flush_touches() {
     const std::scoped_lock lock(touch_mutex_);
     batch.swap(pending_touch_);
   }
-  cas_->meta_put(batch);
+  cas_->meta_renew(batch);
 }
 
 auto TreeStore::expire_roots(std::string_view prefix, uint64_t now) -> size_t {

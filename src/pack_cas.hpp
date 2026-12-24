@@ -67,8 +67,9 @@ public:
 
   // separate dbi; writes join an open batch
   void meta_put(std::string_view key, std::string_view val);
-  // one txn for all records: outside a batch, each txn is a flush
-  void meta_put(const std::unordered_map<std::string, std::string> &records);
+  // Writes the records whose key is still there. One txn for all: outside a
+  // batch, each txn is a flush.
+  void meta_renew(const std::unordered_map<std::string, std::string> &records);
   [[nodiscard]] auto meta_get(std::string_view key, std::string &out) -> bool;
   void meta_del(std::string_view key);
   void meta_scan(

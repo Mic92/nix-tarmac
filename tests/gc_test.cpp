@@ -115,7 +115,7 @@ int main(int argc, char **argv) {
 
   size_t evicted = 0;
   for (auto &r : roots)
-    if (!store.hasTree(r.root))
+    if (!store.cas().has(r.root))
       evicted++;
   printf("evicted %zu of %zu cold roots\n", evicted, roots.size());
   assert(evicted == roots.size());

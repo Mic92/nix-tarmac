@@ -200,7 +200,11 @@ public:
     if (!path.isRoot() || type_ != 's') {
       throw nix::Error("path '%s' is not a symlink", path);
     }
-    return ctx_->healing(id_, [&] { return ctx_->store.readBlob(id_); });
+    std::string target;
+    if (!ctx_->healing([&] { return ctx_->store.cas().get(id_, target); })) {
+      throw nix::Error("missing blob for '%s'", path);
+    }
+    return target;
   }
 
 private:
@@ -306,7 +310,8 @@ struct TarmacStore : nix::Store {
         return std::nullopt;
       }
       auto rec = PathRecord::decode(*raw);
-      if (!state->store.cas().has(rec.root_id)) {
+      if (rec.root_type == 'd' ? !state->store.hasTree(rec.root_id)
+                               : !state->store.cas().has(rec.root_id)) {
         state->store.cas().meta_del(metaKey(kPathPrefix, path));
         return std::nullopt;
       }
