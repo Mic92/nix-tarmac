@@ -38,6 +38,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -77,13 +78,22 @@ public:
     } catch (nix::EndOfFile &) {
       return 0;
     } catch (...) {
+      self->error_ = std::current_exception();
       return -1;
+    }
+  }
+
+  // libarchive only knows that a read failed, not why the download did
+  void rethrowError() const {
+    if (error_) {
+      std::rethrow_exception(error_);
     }
   }
 
 private:
   nix::Source *source_;
   std::vector<char> buf_ = std::vector<char>(kDownloadChunk);
+  std::exception_ptr error_;
 };
 
 auto has_tarball_extension(const nix::ParsedURL &url) -> bool {
@@ -104,32 +114,33 @@ auto is_zip(const std::string &url) -> bool {
          nix::toLower(parsed.path.back()).ends_with(".zip");
 }
 
-auto open_archive(nix::Source &source, const std::string &url)
-    -> std::pair<struct archive *, std::unique_ptr<SourceReader>> {
-  auto reader = std::make_unique<SourceReader>(source);
+auto open_archive(SourceReader &reader, const std::string &url)
+    -> struct archive * {
   struct archive *arc = archive_read_new();
   archive_read_support_filter_all(arc);
   archive_read_support_format_all(arc);
-  if (archive_read_open(arc, reader.get(), nullptr, SourceReader::read_cb,
+  if (archive_read_open(arc, &reader, nullptr, SourceReader::read_cb,
                         nullptr) != ARCHIVE_OK) {
     const char *msg = archive_error_string(arc);
     const std::string err = msg != nullptr ? msg : "unknown archive error";
     archive_read_free(arc);
     throw nix::Error("failed to read tarball '%s': %s", url, err);
   }
-  return {arc, std::move(reader)};
+  return arc;
 }
 
 // Like the builtin, a zip is written to a file first: libarchive only reads
 // its central directory, and so its modes and symlinks, when it can seek.
-auto ingest_zip(TreeStore &store, nix::Source &source) -> IngestResult {
+auto ingest_zip(TreeStore &store, nix::Source &source,
+                const std::function<void()> &before_write) -> IngestResult {
   auto [fd, path] = nix::createTempFile("nix-zipfile");
   const nix::AutoDelete cleanup{path};
   {
     nix::FdSink sink(fd.get());
     source.drainInto(sink);
   }
-  return ingest_tarball_file(store, std::filesystem::path(path).string());
+  return ingest_tarball_file(store, std::filesystem::path(path).string(),
+                             before_write);
 }
 
 struct FastTarballInputScheme : nix::fetchers::InputScheme {
@@ -327,13 +338,21 @@ private:
           });
     });
 
-    const std::scoped_lock lock(ctx.mutex);
+    // other threads may write while this one downloads
+    std::unique_lock lock(ctx.mutex, std::defer_lock);
+    const auto before_write = [&] -> void { lock.lock(); };
     IngestResult ingest;
     if (is_zip(url)) {
-      ingest = ingest_zip(ctx.store, *source);
+      ingest = ingest_zip(ctx.store, *source, before_write);
     } else {
-      auto [arc, reader] = open_archive(*source, url);
-      ingest = ingest_archive(ctx.store, arc);
+      SourceReader reader(*source);
+      try {
+        ingest =
+            ingest_archive(ctx.store, open_archive(reader, url), before_write);
+      } catch (...) {
+        reader.rethrowError();
+        throw;
+      }
     }
     // like the builtin: a single top-level directory is stripped
     if (auto top = ctx.store.readTree(ingest.root);
@@ -341,6 +360,7 @@ private:
       ingest.root = top[0].id;
       ctx.store.registerRoot(ingest.root);
     }
+    ctx.collectGarbage();
 
     auto result = transfer->lock();
     if (result->cached && cached) {

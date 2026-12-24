@@ -8,10 +8,10 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -34,8 +34,8 @@ public:
   static constexpr Duration kDefaultGcInterval = std::chrono::days(1);
   static constexpr Duration kDefaultTouchInterval = std::chrono::hours(1);
 
-  // roots unused for ttl are evicted; the GC pass runs at most once per
-  // gc_interval, triggered by ingest or an explicit maybeGc()
+  // roots unused for ttl are evicted; maybeGc() runs a GC pass at most once
+  // per gc_interval
   explicit TreeStore(std::unique_ptr<PackCas> cas, Duration ttl = kDefaultTtl,
                      Duration gc_interval = kDefaultGcInterval,
                      Duration touch_interval = kDefaultTouchInterval)
@@ -61,6 +61,7 @@ public:
     return cas_->size(blob_id, out);
   }
   auto hasTree(const std::string &tree_id) -> bool;
+  void batch(const std::function<void()> &fill); // see PackCas::batch()
   void sync();
   auto cas() -> PackCas & { return *cas_; }
 
@@ -76,15 +77,16 @@ public:
   auto roots_info() -> std::vector<RootInfo>;
 
 private:
-  void mark_live(const std::string &root,
-                 std::unordered_set<std::string> &live);
+  void mark_live(const std::string &root, PackCas::HashSet &live);
+  // expires roots and returns what the others keep; nullopt if none expired
+  auto mark(uint64_t now) -> std::optional<PackCas::HashSet>;
   auto expire_roots(std::string_view prefix, uint64_t now) -> size_t;
   void flush_touches();
 
   std::unique_ptr<PackCas> cas_;
   // deferred so read paths never open a write txn
   std::mutex touch_mutex_;
-  std::unordered_map<std::string, uint64_t> pending_touch_;
+  std::unordered_map<std::string, std::string> pending_touch_;
   uint64_t ttl_ns_;
   uint64_t gc_interval_ns_;
   uint64_t touch_interval_ns_;
@@ -97,10 +99,15 @@ struct IngestResult {
   int64_t last_modified = 0;
 };
 
-// consumes and frees the archive; caller opened it (file, memory, stream)
-auto ingest_archive(TreeStore &store, struct archive *arc) -> IngestResult;
-auto ingest_tarball_file(TreeStore &store, const std::string &path)
-    -> IngestResult;
+// consumes and frees the archive; caller opened it (file, memory, stream).
+// before_write runs once the input has ended: writers of one PackCas must
+// be serialized from there on.
+auto ingest_archive(
+    TreeStore &store, struct archive *arc,
+    const std::function<void()> &before_write = [] {}) -> IngestResult;
+auto ingest_tarball_file(
+    TreeStore &store, const std::string &path,
+    const std::function<void()> &before_write = [] {}) -> IngestResult;
 
 class TreeWalker {
 public:

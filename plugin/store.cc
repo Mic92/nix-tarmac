@@ -39,6 +39,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -438,20 +439,19 @@ struct TarmacStore : nix::Store {
   void storeObject(const nix::ValidPathInfo &info,
                    const nix::MemorySourceAccessor::File &file) {
     const std::scoped_lock lock(state->mutex);
-    auto [type, id] = ingest(state->store, file);
     PathRecord rec;
-    rec.root_type = type;
-    rec.root_id = std::move(id);
     rec.nar_hash = info.narHash.to_string(nix::HashFormat::SRI, true);
     rec.nar_size = info.narSize;
     rec.ca = renderContentAddress(info.ca);
     for (const auto &ref : info.references) {
       rec.refs.emplace_back(ref.to_string());
     }
-    state->store.registerRoot(rec.root_id, rec.root_type == 'd');
-    metaPut(kPathPrefix, info.path, rec.encode());
-    // commit promptly, the writer flock blocks other eval workers
-    state->store.sync();
+    // one batch per object, the writer flock blocks other eval workers
+    state->store.batch([&] {
+      std::tie(rec.root_type, rec.root_id) = ingest(state->store, file);
+      state->store.registerRoot(rec.root_id, rec.root_type == 'd');
+      metaPut(kPathPrefix, info.path, rec.encode());
+    });
   }
 
   void addToStore(const nix::ValidPathInfo &info, nix::Source &source,
@@ -511,10 +511,11 @@ struct TarmacStore : nix::Store {
     auto drvPath = nix::computeStorePath(*this, drv);
     if (!drvText(drvPath)) {
       const std::scoped_lock lock(state->mutex);
-      const auto id = state->store.putBlob(unparseDrv(*this, drv));
-      state->store.registerRoot(id, false);
-      metaPut(kDrvPrefix, drvPath, id);
-      state->store.sync();
+      state->store.batch([&] {
+        const auto id = state->store.putBlob(unparseDrv(*this, drv));
+        state->store.registerRoot(id, false);
+        metaPut(kDrvPrefix, drvPath, id);
+      });
     }
     return drvPath;
   }

@@ -27,7 +27,6 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -323,8 +322,8 @@ auto split_path(std::string_view path)
   return comps;
 }
 
-void apply_item(TreeStore &store, MemNode &root, TarItem &item,
-                IngestResult &res) {
+void apply_item(PackCas &cas, PackCas::Staging &staging, MemNode &root,
+                TarItem &item, IngestResult &res) {
   const auto comps = split_path(item.path);
   if (!comps) {
     throw std::runtime_error("path '" + item.path + "' too long");
@@ -343,7 +342,7 @@ void apply_item(TreeStore &store, MemNode &root, TarItem &item,
     add_node(root, *comps, item.path, {});
   } else {
     add_node(root, *comps, item.path,
-             {item.type, store.putBlob(item.data), {}});
+             {item.type, cas.stage(staging, item.data), {}});
     res.files++;
   }
 }
@@ -420,8 +419,10 @@ auto TreeStore::hasTree(const std::string &tree_id) -> bool {
   return cas_->has(tree_id);
 }
 
-auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
+auto ingest_archive(TreeStore &store, archive *arc,
+                    const std::function<void()> &before_write) -> IngestResult {
   const ArchivePtr guard(arc, archive_read_free);
+  const auto staging = store.cas().new_staging();
   ItemQueue queue;
   int64_t newest = 0; // the producer's until it is joined
   std::jthread producer([&] -> void {
@@ -435,10 +436,10 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
 
   IngestResult res;
   MemNode root;
-  TarItem item;
   try {
+    TarItem item;
     while (queue.pop(item)) {
-      apply_item(store, root, item, res);
+      apply_item(store.cas(), *staging, root, item, res);
     }
   } catch (...) {
     queue.close(); // unblock the producer so jthread can join
@@ -449,15 +450,20 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
     std::rethrow_exception(queue.err);
   }
 
-  res.last_modified = newest;
-  res.root = flush_tree(store, root);
-  store.registerRoot(res.root);
+  // from here on nothing waits for the input
+  before_write();
+  store.batch([&] -> void {
+    store.cas().take_in(*staging);
+    res.root = flush_tree(store, root);
+    store.registerRoot(res.root);
+  });
   store.sync();
-  store.maybeGc();
+  res.last_modified = newest;
   return res;
 }
 
-auto ingest_tarball_file(TreeStore &store, const std::string &path)
+auto ingest_tarball_file(TreeStore &store, const std::string &path,
+                         const std::function<void()> &before_write)
     -> IngestResult {
   ArchivePtr arc(archive_read_new(), archive_read_free);
   archive_read_support_filter_all(arc.get());
@@ -466,7 +472,7 @@ auto ingest_tarball_file(TreeStore &store, const std::string &path)
       ARCHIVE_OK) {
     throw std::runtime_error(path + ": " + archive_err(arc.get()));
   }
-  return ingest_archive(store, arc.release());
+  return ingest_archive(store, arc.release(), before_write);
 }
 
 // GC: roots idle past the TTL are dropped, then mark-and-sweep compaction
@@ -522,7 +528,7 @@ void TreeStore::touchRoot(const std::string &root, bool tree) {
     return; // steady state: cache hits write nothing
   }
   const std::scoped_lock lock(touch_mutex_);
-  pending_touch_.try_emplace(key, now);
+  pending_touch_.try_emplace(key, be64(now));
 }
 
 TreeStore::~TreeStore() {
@@ -532,27 +538,32 @@ TreeStore::~TreeStore() {
   }
 }
 
+void TreeStore::batch(const std::function<void()> &fill) {
+  cas_->batch([&] -> void {
+    fill();
+    flush_touches();
+  });
+}
+
 void TreeStore::sync() {
   flush_touches();
   cas_->sync();
 }
 
 void TreeStore::flush_touches() {
-  std::unordered_map<std::string, uint64_t> batch;
+  std::unordered_map<std::string, std::string> batch;
   {
     const std::scoped_lock lock(touch_mutex_);
     batch.swap(pending_touch_);
   }
-  for (const auto &[key, stamp] : batch) {
-    cas_->meta_put(key, be64(stamp));
-  }
+  cas_->meta_put(batch);
 }
 
 auto TreeStore::expire_roots(std::string_view prefix, uint64_t now) -> size_t {
   std::vector<std::string> expired;
   cas_->meta_scan(prefix,
                   [&](std::string_view key, std::string_view val) -> bool {
-                    if (is_timestamp(val) && now - rbe64(val) >= ttl_ns_) {
+                    if (is_timestamp(val) && rbe64(val) + ttl_ns_ <= now) {
                       expired.emplace_back(key);
                     }
                     return true;
@@ -563,8 +574,7 @@ auto TreeStore::expire_roots(std::string_view prefix, uint64_t now) -> size_t {
   return expired.size();
 }
 
-void TreeStore::mark_live(const std::string &root,
-                          std::unordered_set<std::string> &live) {
+void TreeStore::mark_live(const std::string &root, PackCas::HashSet &live) {
   std::vector<std::string> pending;
   if (live.insert(root).second) {
     pending.push_back(root);
@@ -589,10 +599,14 @@ void TreeStore::maybeGc() {
     return;
   }
   cas_->meta_put("lastgc", be64(now));
+  cas_->compact([&] -> std::optional<PackCas::HashSet> { return mark(now); });
+}
+
+auto TreeStore::mark(uint64_t now) -> std::optional<PackCas::HashSet> {
   if (expire_roots("R", now) + expire_roots("B", now) == 0) {
-    return;
+    return std::nullopt;
   }
-  std::unordered_set<std::string> live;
+  PackCas::HashSet live;
   std::vector<std::string> broken;
   cas_->meta_scan("R", [&](std::string_view key, std::string_view) -> bool {
     const std::string root(key.substr(1));
@@ -610,9 +624,7 @@ void TreeStore::maybeGc() {
     live.insert(std::string(key.substr(1)));
     return true;
   });
-  cas_->compact([&](std::string_view hash) -> bool {
-    return live.contains(std::string(hash));
-  });
+  return live;
 }
 
 auto TreeStore::roots_info() -> std::vector<TreeStore::RootInfo> {

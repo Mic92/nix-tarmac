@@ -100,6 +100,7 @@ int main(int argc, char **argv) {
   store.touchRoot(first.root);
   store.touchRoot(warm_blob, false);
   auto last = ingest(store, 6);
+  store.maybeGc();
 
   uint64_t size = store.cas().pack_size();
   printf("pack size %lu -> %lu after TTL expiry\n",
@@ -119,7 +120,9 @@ int main(int argc, char **argv) {
   printf("evicted %zu of %zu cold roots\n", evicted, roots.size());
   assert(evicted == roots.size());
 
-  assert(store.cas().has(warm_blob));
+  std::string warm;
+  assert(store.cas().get(warm_blob, warm) &&
+         warm == "blob kept alive by touch");
   assert(!store.cas().has(cold_blob));
 
   auto again = ingest(store, 1);
