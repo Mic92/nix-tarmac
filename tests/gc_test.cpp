@@ -100,6 +100,7 @@ int main(int argc, char **argv) {
   store.touchRoot(first.root);
   store.touchRoot(warm_blob, false);
   auto last = ingest(store, 6);
+  store.maybeGc();
 
   uint64_t size = store.cas().pack_size();
   printf("pack size %lu -> %lu after TTL expiry\n",

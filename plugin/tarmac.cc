@@ -341,6 +341,7 @@ private:
       ingest.root = top[0].id;
       ctx.store.registerRoot(ingest.root);
     }
+    ctx.collectGarbage();
 
     auto result = transfer->lock();
     if (result->cached && cached) {

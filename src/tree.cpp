@@ -452,7 +452,6 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
   res.root = flush_tree(store, root);
   store.registerRoot(res.root);
   store.sync();
-  store.maybeGc();
   return res;
 }
 

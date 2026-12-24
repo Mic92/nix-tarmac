@@ -34,8 +34,8 @@ public:
   static constexpr Duration kDefaultGcInterval = std::chrono::days(1);
   static constexpr Duration kDefaultTouchInterval = std::chrono::hours(1);
 
-  // roots unused for ttl are evicted; the GC pass runs at most once per
-  // gc_interval, triggered by ingest or an explicit maybeGc()
+  // roots unused for ttl are evicted; maybeGc() runs a GC pass at most once
+  // per gc_interval
   explicit TreeStore(std::unique_ptr<PackCas> cas, Duration ttl = kDefaultTtl,
                      Duration gc_interval = kDefaultGcInterval,
                      Duration touch_interval = kDefaultTouchInterval)
