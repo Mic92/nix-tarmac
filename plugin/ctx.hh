@@ -27,6 +27,11 @@ struct Ctx {
 
   explicit Ctx(std::string directory)
       : dir(std::move(directory)), store(openHealed(dir)) {
+    collectGarbage();
+  }
+
+  // a failure must not fail the caller, whose own work is done
+  void collectGarbage() {
     try {
       store.maybeGc();
     } catch (const std::exception &err) {

@@ -8,10 +8,10 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -34,8 +34,8 @@ public:
   static constexpr Duration kDefaultGcInterval = std::chrono::days(1);
   static constexpr Duration kDefaultTouchInterval = std::chrono::hours(1);
 
-  // roots unused for ttl are evicted; the GC pass runs at most once per
-  // gc_interval, triggered by ingest or an explicit maybeGc()
+  // roots unused for ttl are evicted; maybeGc() runs a GC pass at most once
+  // per gc_interval
   explicit TreeStore(std::unique_ptr<PackCas> cas, Duration ttl = kDefaultTtl,
                      Duration gc_interval = kDefaultGcInterval,
                      Duration touch_interval = kDefaultTouchInterval)
@@ -76,15 +76,16 @@ public:
   auto roots_info() -> std::vector<RootInfo>;
 
 private:
-  void mark_live(const std::string &root,
-                 std::unordered_set<std::string> &live);
+  void mark_live(const std::string &root, PackCas::HashSet &live);
+  // expires roots and returns what the others keep; nullopt if none expired
+  auto mark(uint64_t now) -> std::optional<PackCas::HashSet>;
   auto expire_roots(std::string_view prefix, uint64_t now) -> size_t;
   void flush_touches();
 
   std::unique_ptr<PackCas> cas_;
   // deferred so read paths never open a write txn
   std::mutex touch_mutex_;
-  std::unordered_map<std::string, uint64_t> pending_touch_;
+  std::unordered_map<std::string, std::string> pending_touch_;
   uint64_t ttl_ns_;
   uint64_t gc_interval_ns_;
   uint64_t touch_interval_ns_;
