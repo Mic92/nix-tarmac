@@ -94,7 +94,8 @@ nothing.
 Without a path, `tarmac://` uses the shared cache described above.
 Eval records survive as long as something reads them. Pass an
 explicit path like `tarmac:///var/cache/evalstore` for an isolated
-store with its own retention.
+store with its own retention. A process opens each cache once, through a
+symlink or a bind mount too.
 
 ## Installation
 

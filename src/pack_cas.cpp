@@ -77,6 +77,13 @@ void mdb_check(int res, const char *what) {
   }
 }
 
+// A process killed inside a read txn leaves its reader slot behind, and LMDB
+// reuses no page freed after that reader's snapshot.
+void begin_write(MDB_env *env, MDB_txn **txn) {
+  mdb_check(mdb_reader_check(env, nullptr), "reader_check");
+  mdb_check(mdb_txn_begin(env, nullptr, 0, txn), "txn_begin");
+}
+
 struct IndexEntry {
   uint64_t off;
   uint64_t len;
@@ -141,7 +148,7 @@ class WriteTxn {
 public:
   WriteTxn(MDB_env *env, MDB_txn *wtxn) : owned_(wtxn == nullptr), txn_(wtxn) {
     if (owned_) {
-      mdb_check(mdb_txn_begin(env, nullptr, 0, &txn_), "txn_begin");
+      begin_write(env, &txn_);
     }
   }
   ~WriteTxn() {
@@ -426,7 +433,7 @@ struct PackCas::Impl {
   void begin_batch() {
     lock_writer();
     try {
-      mdb_check(mdb_txn_begin(env, nullptr, 0, &wtxn), "txn_begin");
+      begin_write(env, &wtxn);
       writer_thread = std::this_thread::get_id();
       auto mapping = mapping_for(read_gen(wtxn), true);
       end = committed_end = mapping->file_size();
@@ -579,8 +586,15 @@ auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
   mdb_check(mdb_env_open(impl->env, idx_dir.c_str(),
                          MDB_NOMETASYNC | MDB_WRITEMAP | MDB_NOTLS, kFileMode),
             "env_open");
+  // LMDB sets close-on-exec on its other files, but not on the data file
+  mdb_filehandle_t data_fd = -1;
+  mdb_check(mdb_env_get_fd(impl->env, &data_fd), "env_get_fd");
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+  if (fcntl(data_fd, F_SETFD, FD_CLOEXEC) < 0) {
+    sys_err("set close-on-exec on " + idx_dir);
+  }
   MDB_txn *txn = nullptr;
-  mdb_check(mdb_txn_begin(impl->env, nullptr, 0, &txn), "txn_begin");
+  begin_write(impl->env, &txn);
   uint64_t gen = 0;
   try {
     mdb_check(mdb_dbi_open(txn, "blobs", MDB_CREATE, &impl->blobs), "dbi_open");
@@ -840,4 +854,14 @@ void PackCas::meta_scan(
   if (res != MDB_SUCCESS && res != MDB_NOTFOUND) {
     mdb_check(res, "cursor_get");
   }
+}
+
+auto PackCas::at(const std::string &dir) const -> bool {
+  mdb_filehandle_t data_fd = -1;
+  struct stat opened{};
+  struct stat named{};
+  return mdb_env_get_fd(impl_->env, &data_fd) == MDB_SUCCESS &&
+         fstat(data_fd, &opened) == 0 &&
+         stat((dir + "/index/data.mdb").c_str(), &named) == 0 &&
+         opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
 }
