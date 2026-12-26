@@ -52,16 +52,6 @@ namespace {
 
 constexpr size_t kDownloadChunk = 1 << 16;
 
-template <typename Func> auto healing(Func func) {
-  try {
-    return func();
-  } catch (const CorruptError &err) {
-    Ctx::get()->poison();
-    throw nix::Error("tarmac cache is corrupt (%s); it resets on the next run",
-                     err.what());
-  }
-}
-
 // libarchive read callback over a Nix Source
 class SourceReader {
 public:
@@ -77,13 +67,22 @@ public:
     } catch (nix::EndOfFile &) {
       return 0;
     } catch (...) {
+      self->error_ = std::current_exception();
       return -1;
+    }
+  }
+
+  // libarchive only knows that a read failed, not why the download did
+  void rethrowError() const {
+    if (error_) {
+      std::rethrow_exception(error_);
     }
   }
 
 private:
   nix::Source *source_;
   std::vector<char> buf_ = std::vector<char>(kDownloadChunk);
+  std::exception_ptr error_;
 };
 
 auto has_tarball_extension(const nix::ParsedURL &url) -> bool {
@@ -104,20 +103,19 @@ auto is_zip(const std::string &url) -> bool {
          nix::toLower(parsed.path.back()).ends_with(".zip");
 }
 
-auto open_archive(nix::Source &source, const std::string &url)
-    -> std::pair<struct archive *, std::unique_ptr<SourceReader>> {
-  auto reader = std::make_unique<SourceReader>(source);
+auto open_archive(SourceReader &reader, const std::string &url)
+    -> struct archive * {
   struct archive *arc = archive_read_new();
   archive_read_support_filter_all(arc);
   archive_read_support_format_all(arc);
-  if (archive_read_open(arc, reader.get(), nullptr, SourceReader::read_cb,
+  if (archive_read_open(arc, &reader, nullptr, SourceReader::read_cb,
                         nullptr) != ARCHIVE_OK) {
     const char *msg = archive_error_string(arc);
     const std::string err = msg != nullptr ? msg : "unknown archive error";
     archive_read_free(arc);
     throw nix::Error("failed to read tarball '%s': %s", url, err);
   }
-  return {arc, std::move(reader)};
+  return arc;
 }
 
 // Like the builtin, a zip is written to a file first: libarchive only reads
@@ -255,8 +253,12 @@ struct FastTarballInputScheme : nix::fetchers::InputScheme {
 
     if (cached) {
       try {
-        if (!ctx.store.hasTree(
-                from_hex(nix::fetchers::getStrAttr(cached->value, "root")))) {
+        const auto root =
+            from_hex(nix::fetchers::getStrAttr(cached->value, "root"));
+        if (ctx.store.hasTree(root)) {
+          // now: the collection after a download would take an expired one
+          ctx.store.touchRoot(root);
+        } else {
           cached.reset();
         }
       } catch (const CorruptError &) {
@@ -269,7 +271,7 @@ struct FastTarballInputScheme : nix::fetchers::InputScheme {
     if (cached && !cached->expired) {
       info = cached->value;
     } else {
-      info = download(settings, url, cached);
+      info = ctx.healing([&] { return download(ctx, settings, url, cached); });
       settings.getCache()->upsert(key, info);
     }
 
@@ -301,9 +303,7 @@ struct FastTarballInputScheme : nix::fetchers::InputScheme {
                                  nix::fetchers::getStrAttr(info, "narHash"));
 
     std::string root = from_hex(nix::fetchers::getStrAttr(info, "root"));
-    ctx.store.touchRoot(root);
-    auto accessor = nix::make_ref<PackAccessor>(ctx.store, std::move(root),
-                                                [] { Ctx::get()->poison(); });
+    auto accessor = nix::make_ref<PackAccessor>(ctx, std::move(root));
     accessor->setPathDisplay("«" + input.to_string() + "»");
     return {accessor, input};
   }
@@ -311,9 +311,9 @@ struct FastTarballInputScheme : nix::fetchers::InputScheme {
 private:
   using CachedResult = std::optional<nix::fetchers::Cache::Result>;
 
-  static auto download(const Settings &settings, const std::string &url,
-                       const CachedResult &cached) -> Attrs {
-    auto &ctx = *Ctx::get();
+  static auto download(Ctx &ctx, const Settings &settings,
+                       const std::string &url, const CachedResult &cached)
+      -> Attrs {
     nix::FileTransferRequest req{nix::VerbatimURL{url}};
     if (cached) {
       req.expectedETag = nix::fetchers::getStrAttr(cached->value, "etag");
@@ -332,8 +332,13 @@ private:
     if (is_zip(url)) {
       ingest = ingest_zip(ctx.store, *source);
     } else {
-      auto [arc, reader] = open_archive(*source, url);
-      ingest = ingest_archive(ctx.store, arc);
+      SourceReader reader(*source);
+      try {
+        ingest = ingest_archive(ctx.store, open_archive(reader, url));
+      } catch (...) {
+        reader.rethrowError();
+        throw;
+      }
     }
     // like the builtin: a single top-level directory is stripped
     if (auto top = ctx.store.readTree(ingest.root);
@@ -341,6 +346,7 @@ private:
       ingest.root = top[0].id;
       ctx.store.registerRoot(ingest.root);
     }
+    ctx.collectGarbage();
 
     auto result = transfer->lock();
     if (result->cached && cached) {

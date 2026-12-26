@@ -54,11 +54,13 @@ and a single hash pass overlap the download.
 ## The cache
 
 Everything lives in one content-addressed packfile in
-`~/.cache/nix/tarmac`, shared by the fetcher and the eval store.
+`~/.cache/nix/tarmac-cache/v3`, shared by the fetcher and the eval store.
+`~/.cache/nix/tarmac`, and files beside `v3`, are from older versions and can
+be deleted.
 Identical content is stored once, no matter which feature wrote it.
 Entries unused for 30 days are garbage collected automatically. If
-the cache is detected as corrupt it is wiped and everything
-regenerates on the next run.
+the cache is detected as corrupt, or a write to its index failed, it is
+wiped and everything regenerates on the next run.
 
 ## Eval store
 
@@ -94,7 +96,9 @@ nothing.
 Without a path, `tarmac://` uses the shared cache described above.
 Eval records survive as long as something reads them. Pass an
 explicit path like `tarmac:///var/cache/evalstore` for an isolated
-store with its own retention.
+store with its own retention, in `v3` there: an older plugin's reset of that
+path removes it too. A process opens each cache once, through a symlink or a
+bind mount too.
 
 ## Installation
 

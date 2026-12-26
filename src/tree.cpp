@@ -27,7 +27,6 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -392,6 +391,10 @@ auto TreeStore::readTree(const std::string &tree_id) -> std::vector<TreeEntry> {
       throw CorruptError("corrupt tree object: truncated");
     }
     entry.name = std::string(buf.substr(pos, name_len));
+    if (entry.name.empty() || entry.name == "." || entry.name == ".." ||
+        entry.name.contains('/') || entry.name.contains('\0')) {
+      throw CorruptError("corrupt tree object: bad name");
+    }
     pos += name_len;
     const auto id_len = static_cast<uint8_t>(buf[pos++]);
     if (pos + id_len > buf.size()) {
@@ -416,10 +419,6 @@ auto TreeStore::readBlob(const std::string &blob_id) -> std::string {
   return out;
 }
 
-auto TreeStore::hasTree(const std::string &tree_id) -> bool {
-  return cas_->has(tree_id);
-}
-
 auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
   const ArchivePtr guard(arc, archive_read_free);
   ItemQueue queue;
@@ -434,26 +433,27 @@ auto ingest_archive(TreeStore &store, archive *arc) -> IngestResult {
   });
 
   IngestResult res;
-  MemNode root;
-  TarItem item;
   try {
-    while (queue.pop(item)) {
-      apply_item(store, root, item, res);
-    }
+    store.batch([&] -> void {
+      MemNode root;
+      TarItem item;
+      while (queue.pop(item)) {
+        apply_item(store, root, item, res);
+      }
+      producer.join();
+      if (queue.err) {
+        std::rethrow_exception(queue.err);
+      }
+      res.root = flush_tree(store, root);
+      store.registerRoot(res.root);
+    });
   } catch (...) {
     queue.close(); // unblock the producer so jthread can join
     throw;
   }
-  producer.join();
-  if (queue.err) {
-    std::rethrow_exception(queue.err);
-  }
 
-  res.last_modified = newest;
-  res.root = flush_tree(store, root);
-  store.registerRoot(res.root);
   store.sync();
-  store.maybeGc();
+  res.last_modified = newest;
   return res;
 }
 
@@ -511,6 +511,11 @@ void TreeStore::registerRoot(const std::string &root, bool tree) {
   cas_->meta_put(root_key(root, tree), be64(now_ns()));
 }
 
+auto TreeStore::hasTree(const std::string &root) -> bool {
+  std::string stamp;
+  return cas_->meta_get(root_key(root, true), stamp);
+}
+
 void TreeStore::touchRoot(const std::string &root, bool tree) {
   const std::string key = root_key(root, tree);
   std::string stamp;
@@ -522,7 +527,7 @@ void TreeStore::touchRoot(const std::string &root, bool tree) {
     return; // steady state: cache hits write nothing
   }
   const std::scoped_lock lock(touch_mutex_);
-  pending_touch_.try_emplace(key, now);
+  pending_touch_.try_emplace(key, be64(now));
 }
 
 TreeStore::~TreeStore() {
@@ -532,27 +537,32 @@ TreeStore::~TreeStore() {
   }
 }
 
+void TreeStore::batch(const std::function<void()> &fill) {
+  cas_->batch([&] -> void {
+    fill();
+    flush_touches();
+  });
+}
+
 void TreeStore::sync() {
   flush_touches();
   cas_->sync();
 }
 
 void TreeStore::flush_touches() {
-  std::unordered_map<std::string, uint64_t> batch;
+  std::unordered_map<std::string, std::string> batch;
   {
     const std::scoped_lock lock(touch_mutex_);
     batch.swap(pending_touch_);
   }
-  for (const auto &[key, stamp] : batch) {
-    cas_->meta_put(key, be64(stamp));
-  }
+  cas_->meta_renew(batch);
 }
 
 auto TreeStore::expire_roots(std::string_view prefix, uint64_t now) -> size_t {
   std::vector<std::string> expired;
   cas_->meta_scan(prefix,
                   [&](std::string_view key, std::string_view val) -> bool {
-                    if (is_timestamp(val) && now - rbe64(val) >= ttl_ns_) {
+                    if (is_timestamp(val) && rbe64(val) + ttl_ns_ <= now) {
                       expired.emplace_back(key);
                     }
                     return true;
@@ -563,21 +573,27 @@ auto TreeStore::expire_roots(std::string_view prefix, uint64_t now) -> size_t {
   return expired.size();
 }
 
-void TreeStore::mark_live(const std::string &root,
-                          std::unordered_set<std::string> &live) {
-  std::vector<std::string> pending;
-  if (live.insert(root).second) {
-    pending.push_back(root);
-  }
+void TreeStore::mark_live(const std::string &root, PackCas::HashSet &live) {
+  PackCas::HashSet tree; // joins live only when all of it was read
+  std::vector<std::string> pending{root};
   while (!pending.empty()) {
-    const std::string tree_id = std::move(pending.back());
+    const std::string id = std::move(pending.back());
     pending.pop_back();
-    for (auto &entry : readTree(tree_id)) {
-      if (live.insert(entry.id).second && entry.type == 'd') {
+    // A file can have the bytes of a directory, and so its id. Only 'd' + id
+    // says that the directory was followed.
+    if (live.contains('d' + id) || !tree.insert('d' + id).second) {
+      continue;
+    }
+    tree.insert(id);
+    for (auto &entry : readTree(id)) {
+      if (entry.type == 'd') {
         pending.push_back(std::move(entry.id));
+      } else {
+        tree.insert(std::move(entry.id));
       }
     }
   }
+  live.merge(tree);
 }
 
 void TreeStore::maybeGc() {
@@ -589,10 +605,14 @@ void TreeStore::maybeGc() {
     return;
   }
   cas_->meta_put("lastgc", be64(now));
+  cas_->compact([&] -> std::optional<PackCas::HashSet> { return mark(now); });
+}
+
+auto TreeStore::mark(uint64_t now) -> std::optional<PackCas::HashSet> {
   if (expire_roots("R", now) + expire_roots("B", now) == 0) {
-    return;
+    return std::nullopt;
   }
-  std::unordered_set<std::string> live;
+  PackCas::HashSet live;
   std::vector<std::string> broken;
   cas_->meta_scan("R", [&](std::string_view key, std::string_view) -> bool {
     const std::string root(key.substr(1));
@@ -610,9 +630,7 @@ void TreeStore::maybeGc() {
     live.insert(std::string(key.substr(1)));
     return true;
   });
-  cas_->compact([&](std::string_view hash) -> bool {
-    return live.contains(std::string(hash));
-  });
+  return live;
 }
 
 auto TreeStore::roots_info() -> std::vector<TreeStore::RootInfo> {
@@ -628,9 +646,9 @@ auto TreeStore::roots_info() -> std::vector<TreeStore::RootInfo> {
 
 auto TreeWalker::tree(const std::string &tree_id)
     -> const std::vector<TreeEntry> & {
-  auto [slot, inserted] = cache_.try_emplace(tree_id);
-  if (inserted) {
-    slot->second = store_->readTree(tree_id);
+  auto slot = cache_.find(tree_id);
+  if (slot == cache_.end()) {
+    slot = cache_.emplace(tree_id, store_->readTree(tree_id)).first;
   }
   return slot->second;
 }

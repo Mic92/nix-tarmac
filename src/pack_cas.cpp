@@ -16,18 +16,21 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -52,7 +55,6 @@ auto data_sync(int fd) -> int {
 
 constexpr size_t kMapSize = 1UL << 40;
 constexpr size_t kIndexMapSize = 32UL << 30;
-constexpr uint64_t kAutoSyncBytes = 256UL << 20;
 constexpr size_t kCompactChunk = 4UL << 20;
 constexpr size_t kHashLen = 32;
 constexpr unsigned kNumDbs = 2;
@@ -64,17 +66,50 @@ constexpr auto kLockPoll = std::chrono::milliseconds(50);
 constexpr int kMaxGenerationRetries = 8;
 constexpr size_t kMinCompressSize = 64;
 constexpr std::string_view kPackPrefix = "pack.";
-// mismatch wipes the cache; bump when IndexEntry or the pack encoding changes
-constexpr std::string_view kFormat = "2";
+constexpr const char *kMark = "poison";
 
 [[noreturn]] void sys_err(const std::string &what) {
   throw std::system_error(errno, std::generic_category(), what);
 }
 
+// LMDB's own codes are negative, an errno is positive
+struct LmdbError : std::runtime_error {
+  int code;
+  LmdbError(const std::string &what, int res)
+      : std::runtime_error(what), code(res) {}
+};
+
 void mdb_check(int res, const char *what) {
-  if (res != MDB_SUCCESS) {
-    throw std::runtime_error(std::string(what) + ": " + mdb_strerror(res));
+  if (res == MDB_SUCCESS) {
+    return;
   }
+  const std::string msg = std::string(what) + ": " + mdb_strerror(res);
+  switch (res) {
+  case MDB_INVALID:
+  case MDB_CORRUPTED:
+  case MDB_PAGE_NOTFOUND:
+  case MDB_CURSOR_FULL: // the tree is too deep to be one of LMDB's
+    throw CorruptError(msg);
+  default:
+    throw LmdbError(msg, res);
+  }
+}
+
+// Whether an open that failed so needs a new index. It reads a fresh
+// environment and writes no page to a sound index, so LMDB's codes of limits
+// and misuse mean damage too, but not that another LMDB made the index.
+auto is_damage(const std::runtime_error &err) -> bool {
+  const auto *lmdb = dynamic_cast<const LmdbError *>(&err);
+  return dynamic_cast<const CorruptError *>(&err) != nullptr ||
+         (lmdb != nullptr && lmdb->code < 0 &&
+          lmdb->code != MDB_VERSION_MISMATCH);
+}
+
+// A process killed inside a read txn leaves its reader slot behind, and LMDB
+// reuses no page freed after that reader's snapshot.
+void begin_write(MDB_env *env, MDB_txn **txn) {
+  mdb_check(mdb_reader_check(env, nullptr), "reader_check");
+  mdb_check(mdb_txn_begin(env, nullptr, 0, txn), "txn_begin");
 }
 
 struct IndexEntry {
@@ -141,7 +176,7 @@ class WriteTxn {
 public:
   WriteTxn(MDB_env *env, MDB_txn *wtxn) : owned_(wtxn == nullptr), txn_(wtxn) {
     if (owned_) {
-      mdb_check(mdb_txn_begin(env, nullptr, 0, &txn_), "txn_begin");
+      begin_write(env, &txn_);
     }
   }
   ~WriteTxn() {
@@ -154,12 +189,9 @@ public:
   auto operator=(const WriteTxn &) -> WriteTxn & = delete;
   auto operator=(WriteTxn &&) -> WriteTxn & = delete;
   [[nodiscard]] auto get() const -> MDB_txn * { return txn_; }
-  void commit() {
-    if (owned_) {
-      MDB_txn *txn = txn_;
-      txn_ = nullptr;
-      mdb_check(mdb_txn_commit(txn), "txn_commit");
-    }
+  // for Impl::check_flush()
+  [[nodiscard]] auto commit() -> int {
+    return owned_ ? mdb_txn_commit(std::exchange(txn_, nullptr)) : MDB_SUCCESS;
   }
 
 private:
@@ -278,6 +310,23 @@ auto open_file(const std::string &path, int flags) -> int {
   return ::open(path.c_str(), flags, kFileMode);
 }
 
+auto open_at(int dir_fd, const std::string &name, int flags) -> int {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat(2) is variadic
+  return ::openat(dir_fd, name.c_str(), flags, kFileMode);
+}
+
+// Whether path still names the file that fd is. If not, another file is there
+// or none: fd keeps its inode number from being used again.
+auto is_at(int fd, const std::string &path) -> bool {
+  struct stat opened{};
+  struct stat named{};
+  if (fstat(fd, &opened) < 0 ||
+      (stat(path.c_str(), &named) < 0 && errno != ENOENT)) {
+    sys_err("stat " + path);
+  }
+  return opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+}
+
 } // namespace
 
 struct PackCas::Impl {
@@ -285,7 +334,8 @@ struct PackCas::Impl {
   MDB_env *env = nullptr;
   MDB_dbi blobs{};
   MDB_dbi meta{};
-  int lock_fd = -1;
+  int dir_fd = -1;
+  std::mutex threads; // with the flock: threads share dir_fd
 
   std::mutex map_mu;
   std::shared_ptr<Mapping> cur;
@@ -293,17 +343,17 @@ struct PackCas::Impl {
 
   // writer state, valid while the flock is held. LMDB txns are bound
   // to one thread, so only the opener may join the batch.
-  MDB_txn *wtxn = nullptr;
-  std::thread::id writer_thread;
+  // Written owner first, read txn first: who sees a txn sees its owner.
+  std::atomic<MDB_txn *> wtxn = nullptr;
+  std::atomic<std::thread::id> writer_thread;
 
   [[nodiscard]] auto batch_txn() const -> MDB_txn * {
-    return (wtxn != nullptr && writer_thread == std::this_thread::get_id())
-               ? wtxn
-               : nullptr;
+    MDB_txn *txn = wtxn;
+    return writer_thread == std::this_thread::get_id() ? txn : nullptr;
   }
   uint64_t committed_end = 0; // pack size covered by committed index
   uint64_t end = 0;           // pack size including current batch
-  uint64_t batch_bytes = 0;
+  bool dir_synced = false;    // by this handle, before its first commit
 
   std::string compress_buf;
 
@@ -318,16 +368,17 @@ struct PackCas::Impl {
     }
     retired.clear();
     cur.reset();
-    if (lock_fd >= 0) {
-      close(lock_fd);
+    if (dir_fd >= 0) {
+      close(dir_fd);
     }
     if (env != nullptr) {
       mdb_env_close(env);
     }
   }
 
-  [[nodiscard]] auto pack_path(uint64_t gen) const -> std::string {
-    return dir + "/" + std::string(kPackPrefix) + std::to_string(gen);
+  // opened through dir_fd: dir may name another directory by now
+  static auto pack_name(uint64_t gen) -> std::string {
+    return std::string(kPackPrefix) + std::to_string(gen);
   }
 
   [[nodiscard]] auto read_gen(MDB_txn *txn) const -> uint64_t {
@@ -335,7 +386,7 @@ struct PackCas::Impl {
     MDB_val val;
     const int res = mdb_get(txn, meta, &key, &val);
     if (res == MDB_NOTFOUND) {
-      return 0;
+      throw CorruptError("the index names no pack");
     }
     mdb_check(res, "mdb_get gen");
     uint64_t gen = 0;
@@ -357,18 +408,21 @@ struct PackCas::Impl {
     auto mapping = std::make_shared<Mapping>();
     mapping->gen = gen;
     const int flags = O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0);
-    mapping->pack_fd = open_file(pack_path(gen), flags);
+    mapping->pack_fd = open_at(dir_fd, pack_name(gen), flags);
     if (mapping->pack_fd < 0) {
       if (!create && errno == ENOENT) {
         return nullptr;
       }
-      sys_err("open " + pack_path(gen));
+      sys_err("open " + dir + "/" + pack_name(gen));
+    }
+    if (!create) {
+      check_live(); // the name may be a later index's
     }
     mapping->size = mapping->file_size();
     void *base =
         mmap(nullptr, kMapSize, PROT_READ, MAP_SHARED, mapping->pack_fd, 0);
     if (base == MAP_FAILED) {
-      sys_err("mmap pack");
+      sys_err("mmap " + dir + "/" + pack_name(gen));
     }
     mapping->base = static_cast<char *>(base);
     return mapping;
@@ -400,14 +454,43 @@ struct PackCas::Impl {
     return mapping;
   }
 
+  auto live_pack(MDB_txn *txn) -> std::shared_ptr<Mapping> {
+    auto mapping = mapping_for(read_gen(txn), false);
+    if (!mapping) {
+      throw CorruptError("the pack that the index names is missing");
+    }
+    return mapping;
+  }
+
   auto current() -> std::shared_ptr<Mapping> {
     const std::scoped_lock lock(map_mu);
     return cur;
   }
 
-  void lock_writer() const {
+  // The writer lock: the directory's own, which nobody can take away as long
+  // as a file is in it. Unlike lock_writer() it waits without a bound, as LMDB
+  // does.
+  void lock() {
+    std::unique_lock guard(threads);
+    while (flock(dir_fd, LOCK_EX) < 0) {
+      if (errno != EINTR) {
+        sys_err("flock");
+      }
+    }
+    (void)guard.release();
+  }
+
+  // not left to close(): a forked child has the lock as well
+  void unlock() {
+    flock(dir_fd, LOCK_UN);
+    threads.unlock();
+  }
+
+  void lock_writer() {
+    std::unique_lock guard(threads);
     for (std::chrono::milliseconds waited{0};; waited += kLockPoll) {
-      if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
+      if (flock(dir_fd, LOCK_EX | LOCK_NB) == 0) {
+        (void)guard.release();
         return;
       }
       if (errno != EWOULDBLOCK) {
@@ -421,38 +504,104 @@ struct PackCas::Impl {
     }
   }
 
-  void unlock_writer() const { flock(lock_fd, LOCK_UN); }
+  // Under the writer lock, which a reset takes, the answer stays true.
+  void check_live() const {
+    mdb_filehandle_t data_fd = -1;
+    mdb_check(mdb_env_get_fd(env, &data_fd), "env_get_fd");
+    if (!is_at(data_fd, dir + "/index/data.mdb")) {
+      throw std::runtime_error("the cache at " + dir +
+                               " was reset after this process opened it; "
+                               "restart the process");
+    }
+  }
+
+  // LMDB's own codes are negative, so any errno counts as a failed flush. The
+  // kernel reports one only once: a later flush can succeed without the lost
+  // pages.
+  void check_flush(int res, const char *what) {
+    if (res > 0) {
+      try {
+        poison();
+      } catch (const std::exception &err) {
+        throw std::runtime_error(std::string(what) + ": " + mdb_strerror(res) +
+                                 "; cannot mark the cache: " + err.what());
+      }
+    }
+    mdb_check(res, what);
+  }
+
+  // synced: a crash must not bring the cache back without its mark
+  void poison() const {
+    const int fd = open_at(dir_fd, kMark, O_WRONLY | O_CREAT | O_CLOEXEC);
+    if (fd < 0) {
+      sys_err("open " + dir + "/" + kMark);
+    }
+    const int res = fsync(fd);
+    close(fd);
+    if (res < 0) {
+      sys_err("fsync " + dir + "/" + kMark);
+    }
+    sync_dir();
+  }
+
+  // for a write by itself; one inside a batch has the lock already
+  [[nodiscard]] auto lock_lone_write() -> std::unique_lock<Impl> {
+    if (batch_txn() != nullptr) {
+      return {};
+    }
+    std::unique_lock lock(*this);
+    check_live();
+    return lock;
+  }
 
   void begin_batch() {
     lock_writer();
     try {
-      mdb_check(mdb_txn_begin(env, nullptr, 0, &wtxn), "txn_begin");
+      check_live();
+      MDB_txn *txn = nullptr;
+      begin_write(env, &txn);
       writer_thread = std::this_thread::get_id();
-      auto mapping = mapping_for(read_gen(wtxn), true);
+      wtxn = txn;
+      auto mapping = live_pack(txn);
       end = committed_end = mapping->file_size();
       mapping->size = end;
-      batch_bytes = 0;
     } catch (...) {
       if (wtxn != nullptr) {
         mdb_txn_abort(wtxn);
         wtxn = nullptr;
       }
-      unlock_writer();
+      unlock();
       throw;
     }
   }
 
+  // a file's own sync need not put its directory entry on disk
+  void sync_dir() const {
+    if (fsync(dir_fd) < 0) {
+      sys_err("fsync " + dir);
+    }
+  }
+
+  // ends the batch even when it throws
   void commit_batch() {
     auto mapping = current();
-    if (data_sync(mapping->pack_fd) < 0) {
-      sys_err("fdatasync pack");
+    try {
+      if (!dir_synced) {
+        sync_dir();
+        dir_synced = true;
+      }
+      if (data_sync(mapping->pack_fd) < 0) {
+        sys_err("fdatasync pack");
+      }
+      // LMDB frees the txn even when the commit fails
+      check_flush(mdb_txn_commit(wtxn.exchange(nullptr)), "txn_commit");
+    } catch (...) {
+      abort_batch();
+      throw;
     }
-    mdb_check(mdb_txn_commit(wtxn), "txn_commit");
-    wtxn = nullptr;
-    mdb_check(mdb_env_sync(env, 1), "env_sync");
     committed_end = end;
     mapping->size = end;
-    unlock_writer();
+    unlock();
   }
 
   void abort_batch() {
@@ -464,13 +613,13 @@ struct PackCas::Impl {
       end = committed_end;
     }
     mapping->size = end;
-    unlock_writer();
+    unlock();
   }
 
   auto lookup(std::string_view hash, IndexEntry &entry, uint64_t *gen_out) const
       -> bool {
     if (hash.size() != kHashLen) {
-      throw std::invalid_argument("bad hash length");
+      throw CorruptError("bad id length");
     }
     const ReadTxn txn(env, batch_txn());
     if (gen_out != nullptr) {
@@ -495,34 +644,13 @@ struct PackCas::Impl {
       if (!lookup(hash, entry, &gen)) {
         return false;
       }
-      mapping = mapping_for(gen, wtxn != nullptr);
+      mapping = mapping_for(gen, false);
       if (mapping) {
         return true;
       }
     }
+    check_live();
     throw std::runtime_error("pack generation churn");
-  }
-
-  void check_format(MDB_txn *txn) const {
-    MDB_val key = to_val("format");
-    MDB_val val;
-    const int res = mdb_get(txn, meta, &key, &val);
-    if (res == MDB_SUCCESS) {
-      if (to_view(val) != kFormat) {
-        throw CorruptError("unsupported cache format");
-      }
-      return;
-    }
-    if (res != MDB_NOTFOUND) {
-      mdb_check(res, "mdb_get format");
-    }
-    MDB_stat stats;
-    mdb_check(mdb_stat(txn, blobs, &stats), "mdb_stat");
-    if (stats.ms_entries != 0) {
-      throw CorruptError("cache predates format versioning");
-    }
-    val = to_val(kFormat);
-    mdb_check(mdb_put(txn, meta, &key, &val, 0), "mdb_put format");
   }
 
   // only safe with the writer lock
@@ -542,7 +670,7 @@ struct PackCas::Impl {
         continue;
       }
       if (gen != live_gen) {
-        unlink(entry.path().c_str());
+        unlinkat(dir_fd, name.c_str(), 0);
       }
     }
   }
@@ -554,60 +682,118 @@ PackCas::~PackCas() = default;
 
 auto PackCas::open(const std::string &dir) -> std::unique_ptr<PackCas> {
   try {
-    return open_once(dir);
-  } catch (const std::exception &) {
-    std::error_code err;
-    std::filesystem::remove_all(dir, err);
-    return open_once(dir);
+    // Each round more means that somebody moved or removed the directory
+    // meanwhile: an open descriptor pins its inode number.
+    for (;;) {
+      if (auto cas = open_once(dir)) {
+        return cas;
+      }
+    }
+  } catch (const std::exception &err) {
+    throw std::runtime_error(
+        "cannot open the cache at " + dir + ": " + err.what() +
+        "; if this stays, remove the directory to start a new cache");
   }
 }
 
+// null if there is a new directory to open: this one was moved away or removed
+// meanwhile, or is corrupt and we moved it away
 auto PackCas::open_once(const std::string &dir) -> std::unique_ptr<PackCas> {
   auto impl = std::make_unique<Impl>();
   impl->dir = dir;
   std::filesystem::create_directories(dir);
-  const std::string idx_dir = dir + "/index";
-  if (mkdir(idx_dir.c_str(), kDirMode) < 0 && errno != EEXIST) {
-    sys_err("mkdir " + idx_dir);
+  impl->dir_fd = open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (impl->dir_fd < 0) {
+    if (errno == ENOENT) {
+      return nullptr;
+    }
+    sys_err("open " + dir);
   }
+  std::unique_lock lock(*impl);
+  if (!is_at(impl->dir_fd, dir)) {
+    return nullptr;
+  }
+  const std::string replaced = dir + ".reset";
+  std::error_code ignored; // a rename onto what is left will say it
+  std::filesystem::remove_all(replaced, ignored);
+  const bool fresh = mkdirat(impl->dir_fd, "index", kDirMode) == 0;
+  if (!fresh && errno == ENOENT) {
+    return nullptr;
+  }
+  if (!fresh && errno != EEXIST) {
+    sys_err("mkdir " + dir + "/index");
+  }
+  try {
+    if (!fresh && std::filesystem::exists(dir + "/" + kMark)) {
+      throw CorruptError("marked as corrupt");
+    }
+    open_index(*impl);
+  } catch (const std::runtime_error &err) {
+    if (!is_at(impl->dir_fd, dir)) { // what failed is not what we locked
+      return nullptr;
+    }
+    if (fresh || !is_damage(err)) {
+      throw;
+    }
+    if (rename(dir.c_str(), replaced.c_str()) < 0) {
+      sys_err(std::string(err.what()) + "; rename " + dir);
+    }
+    lock.unlock(); // a terminal can block
+    std::fprintf(stderr,
+                 "nix-tarmac: the cache at %s was corrupt (%s); starting a "
+                 "new one\n",
+                 dir.c_str(), err.what());
+    return nullptr;
+  }
+  return std::unique_ptr<PackCas>(new PackCas(std::move(impl)));
+}
 
-  mdb_check(mdb_env_create(&impl->env), "env_create");
-  mdb_check(mdb_env_set_mapsize(impl->env, kIndexMapSize), "set_mapsize");
-  mdb_check(mdb_env_set_maxdbs(impl->env, kNumDbs), "set_maxdbs");
+void PackCas::open_index(Impl &impl) {
+  const std::string idx_dir = impl.dir + "/index";
+
+  mdb_check(mdb_env_create(&impl.env), "env_create");
+  mdb_check(mdb_env_set_mapsize(impl.env, kIndexMapSize), "set_mapsize");
+  mdb_check(mdb_env_set_maxdbs(impl.env, kNumDbs), "set_maxdbs");
+  // LMDB looks for readers in lock.mdb. A running rm -r can take that file
+  // first, even just before LMDB opens it, and LMDB makes another. A writer
+  // would then reuse pages that a reader still uses. So look twice.
+  const std::string readers = idx_dir + "/lock.mdb";
+  struct stat before{};
+  struct stat after{};
+  (void)stat(readers.c_str(), &before);
   // NOMETASYNC flushes a commit's pages before its meta page: a crash may
   // undo the last commit but cannot corrupt the index
-  mdb_check(mdb_env_open(impl->env, idx_dir.c_str(),
+  mdb_check(mdb_env_open(impl.env, idx_dir.c_str(),
                          MDB_NOMETASYNC | MDB_WRITEMAP | MDB_NOTLS, kFileMode),
             "env_open");
-  MDB_txn *txn = nullptr;
-  mdb_check(mdb_txn_begin(impl->env, nullptr, 0, &txn), "txn_begin");
-  uint64_t gen = 0;
-  try {
-    mdb_check(mdb_dbi_open(txn, "blobs", MDB_CREATE, &impl->blobs), "dbi_open");
-    mdb_check(mdb_dbi_open(txn, "meta", MDB_CREATE, &impl->meta), "dbi_open");
-    impl->check_format(txn);
-    gen = impl->read_gen(txn);
-  } catch (...) {
-    mdb_txn_abort(txn);
-    throw;
+  (void)stat(readers.c_str(), &after);
+  // the index was opened by path, a pack is not
+  if (!is_at(impl.dir_fd, impl.dir)) {
+    throw std::runtime_error("the directory was replaced");
   }
-  mdb_check(mdb_txn_commit(txn), "txn_commit");
-
-  const std::string lock = dir + "/lock";
-  impl->lock_fd = open_file(lock, O_RDWR | O_CREAT | O_CLOEXEC);
-  if (impl->lock_fd < 0) {
-    sys_err("open " + lock);
+  // LMDB sets close-on-exec on its other files, but not on the data file
+  mdb_filehandle_t data_fd = -1;
+  mdb_check(mdb_env_get_fd(impl.env, &data_fd), "env_get_fd");
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+  if (fcntl(data_fd, F_SETFD, FD_CLOEXEC) < 0) {
+    sys_err("set close-on-exec on " + idx_dir);
   }
-
-  if (flock(impl->lock_fd, LOCK_EX | LOCK_NB) == 0) {
-    impl->cleanup_orphans(gen);
-    impl->unlock_writer();
+  WriteTxn txn(impl.env, nullptr);
+  MDB_stat stats;
+  mdb_check(mdb_env_stat(impl.env, &stats), "env_stat");
+  mdb_check(mdb_dbi_open(txn.get(), "blobs", MDB_CREATE, &impl.blobs),
+            "dbi_open");
+  mdb_check(mdb_dbi_open(txn.get(), "meta", MDB_CREATE, &impl.meta),
+            "dbi_open");
+  if (stats.ms_entries == 0) { // nothing was ever committed
+    impl.mapping_for(0, true);
+    impl.write_gen(txn.get(), 0);
+  } else if (before.st_ino != after.st_ino) {
+    throw CorruptError("lock.mdb was removed");
   }
-  if (!impl->mapping_for(gen, true)) {
-    throw std::runtime_error("cannot map pack");
-  }
-
-  return std::unique_ptr<PackCas>(new PackCas(std::move(impl)));
+  const uint64_t gen = impl.live_pack(txn.get())->gen;
+  impl.check_flush(txn.commit(), "txn_commit");
+  impl.cleanup_orphans(gen);
 }
 
 auto PackCas::put(std::string_view data) -> std::string {
@@ -643,10 +829,6 @@ auto PackCas::put(std::string_view data) -> std::string {
   mdb_check(mdb_put(impl.wtxn, impl.blobs, &key, &val, MDB_NOOVERWRITE),
             "mdb_put");
   impl.end += stored.size();
-  impl.batch_bytes += stored.size();
-  if (impl.batch_bytes >= kAutoSyncBytes) {
-    sync();
-  }
   return hash;
 }
 
@@ -657,6 +839,7 @@ auto PackCas::get(std::string_view hash, std::string &out) -> bool {
   if (!impl_->locate(hash, entry, mapping)) {
     return false;
   }
+  (void)mapping->view(entry.off, entry.len); // throws if the pack is shorter
   if (!entry.compressed()) {
     out.resize(entry.len);
     pread_all(mapping->pack_fd, out, entry.off);
@@ -699,34 +882,57 @@ auto PackCas::has(std::string_view hash) -> bool {
   return impl_->lookup(hash, entry, nullptr);
 }
 
+void PackCas::batch(const std::function<void()> &fill) {
+  auto &impl = *impl_;
+  try {
+    fill();
+    if (impl.batch_txn() != nullptr) {
+      impl.commit_batch();
+    }
+  } catch (...) {
+    if (impl.batch_txn() != nullptr) {
+      impl.abort_batch();
+    }
+    throw;
+  }
+}
+
 void PackCas::sync() {
   if (impl_->wtxn != nullptr) {
     impl_->commit_batch();
   }
+  impl_->check_flush(mdb_env_sync(impl_->env, 1), "env_sync");
 }
+
+void PackCas::poison() { impl_->poison(); }
 
 auto PackCas::pack_size() -> uint64_t { return impl_->current()->file_size(); }
 
-void PackCas::compact(const std::function<bool(std::string_view)> &live) {
+void PackCas::compact(const std::function<std::optional<HashSet>()> &mark) {
   auto &impl = *impl_;
   sync();
-  impl.lock_writer();
+  impl.begin_batch();
   int new_fd = -1;
-  std::string new_path;
+  std::string new_pack;
   try {
-    WriteTxn txn(impl.env, nullptr);
-    const uint64_t gen = impl.read_gen(txn.get());
-    auto mapping = impl.mapping_for(gen, true);
-    mapping->size = mapping->file_size();
+    const auto live = mark();
+    if (!live) {
+      impl.abort_batch();
+      return;
+    }
+    MDB_txn *txn = impl.wtxn;
+    const uint64_t gen = impl.read_gen(txn);
+    auto mapping = impl.current();
 
-    new_path = impl.pack_path(gen + 1);
-    new_fd = open_file(new_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC);
+    new_pack = Impl::pack_name(gen + 1);
+    new_fd =
+        open_at(impl.dir_fd, new_pack, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC);
     if (new_fd < 0) {
-      sys_err("open " + new_path);
+      sys_err("open " + impl.dir + "/" + new_pack);
     }
 
     MDB_cursor *cursor = nullptr;
-    mdb_check(mdb_cursor_open(txn.get(), impl.blobs, &cursor), "cursor_open");
+    mdb_check(mdb_cursor_open(txn, impl.blobs, &cursor), "cursor_open");
     std::vector<std::pair<std::string, IndexEntry>> keep;
     std::string buf;
     buf.reserve(kCompactChunk);
@@ -737,12 +943,13 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
     while ((res = mdb_cursor_get(cursor, &key, &val, MDB_NEXT)) ==
            MDB_SUCCESS) {
       const IndexEntry entry = decode_entry(val);
-      const std::string_view hash = to_view(key);
-      if (!live(hash)) {
+      std::string hash(to_view(key));
+      if (!live->contains(hash)) {
         continue;
       }
       buf += mapping->view(entry.off, entry.len);
-      keep.emplace_back(hash, IndexEntry{new_off, entry.len, entry.raw_len});
+      keep.emplace_back(std::move(hash),
+                        IndexEntry{new_off, entry.len, entry.raw_len});
       new_off += entry.len;
       if (buf.size() >= kCompactChunk) {
         write_all(new_fd, buf);
@@ -754,44 +961,70 @@ void PackCas::compact(const std::function<bool(std::string_view)> &live) {
     }
     mdb_cursor_close(cursor);
     write_all(new_fd, buf);
+    impl.sync_dir();
     if (data_sync(new_fd) < 0) {
       sys_err("fdatasync new pack");
     }
 
-    mdb_check(mdb_drop(txn.get(), impl.blobs, 0), "mdb_drop");
+    mdb_check(mdb_drop(txn, impl.blobs, 0), "mdb_drop");
     for (auto &[hash, entry] : keep) {
       MDB_val new_key = to_val(hash);
       MDB_val new_val{sizeof(entry), &entry};
-      mdb_check(mdb_put(txn.get(), impl.blobs, &new_key, &new_val, 0),
-                "mdb_put");
+      mdb_check(mdb_put(txn, impl.blobs, &new_key, &new_val, 0), "mdb_put");
     }
-    impl.write_gen(txn.get(), gen + 1);
-    txn.commit();
-    mdb_check(mdb_env_sync(impl.env, 1), "env_sync");
-
+    impl.write_gen(txn, gen + 1);
+    // LMDB frees the txn even when the commit fails
+    impl.check_flush(mdb_txn_commit(impl.wtxn.exchange(nullptr)), "txn_commit");
     close(new_fd);
-    new_fd = -1;
-    unlink(impl.pack_path(gen).c_str());
-    impl.mapping_for(gen + 1, true);
+    new_fd = -1; // the index names the new pack now: keep it from here on
+    impl.check_flush(mdb_env_sync(impl.env, 1), "env_sync");
+
+    unlinkat(impl.dir_fd, Impl::pack_name(gen).c_str(), 0);
+    impl.mapping_for(gen + 1, false);
     impl.committed_end = impl.end = new_off;
-    impl.unlock_writer();
+    impl.unlock();
   } catch (...) {
     if (new_fd >= 0) {
       close(new_fd);
-      unlink(new_path.c_str());
+      unlinkat(impl.dir_fd, new_pack.c_str(), 0);
     }
-    impl.unlock_writer();
+    // not abort_batch(): the sweep appends to no pack, so there is none to cut
+    mdb_txn_abort(impl.wtxn.exchange(nullptr));
+    impl.unlock();
     throw;
   }
 }
 
 void PackCas::meta_put(std::string_view key, std::string_view val) {
   auto &impl = *impl_;
+  const auto lock = impl.lock_lone_write();
   WriteTxn txn(impl.env, impl.batch_txn());
   MDB_val mkey = to_val(key);
   MDB_val mval = to_val(val);
   mdb_check(mdb_put(txn.get(), impl.meta, &mkey, &mval, 0), "mdb_put meta");
-  txn.commit();
+  impl.check_flush(txn.commit(), "txn_commit");
+}
+
+void PackCas::meta_renew(
+    const std::unordered_map<std::string, std::string> &records) {
+  if (records.empty()) {
+    return;
+  }
+  auto &impl = *impl_;
+  const auto lock = impl.lock_lone_write();
+  WriteTxn txn(impl.env, impl.batch_txn());
+  for (const auto &[key, val] : records) {
+    MDB_val mkey = to_val(key);
+    MDB_val mval;
+    const int res = mdb_get(txn.get(), impl.meta, &mkey, &mval);
+    if (res == MDB_NOTFOUND) {
+      continue;
+    }
+    mdb_check(res, "mdb_get meta");
+    mval = to_val(val);
+    mdb_check(mdb_put(txn.get(), impl.meta, &mkey, &mval, 0), "mdb_put meta");
+  }
+  impl.check_flush(txn.commit(), "txn_commit");
 }
 
 auto PackCas::meta_get(std::string_view key, std::string &out) -> bool {
@@ -810,13 +1043,14 @@ auto PackCas::meta_get(std::string_view key, std::string &out) -> bool {
 
 void PackCas::meta_del(std::string_view key) {
   auto &impl = *impl_;
+  const auto lock = impl.lock_lone_write();
   WriteTxn txn(impl.env, impl.batch_txn());
   MDB_val mkey = to_val(key);
   const int res = mdb_del(txn.get(), impl.meta, &mkey, nullptr);
   if (res != MDB_NOTFOUND) {
     mdb_check(res, "mdb_del meta");
   }
-  txn.commit();
+  impl.check_flush(txn.commit(), "txn_commit");
 }
 
 void PackCas::meta_scan(
@@ -839,5 +1073,13 @@ void PackCas::meta_scan(
   mdb_cursor_close(cursor);
   if (res != MDB_SUCCESS && res != MDB_NOTFOUND) {
     mdb_check(res, "cursor_get");
+  }
+}
+
+auto PackCas::at(const std::string &dir) const -> std::optional<bool> {
+  try {
+    return is_at(impl_->dir_fd, dir);
+  } catch (const std::exception &) {
+    return std::nullopt;
   }
 }
