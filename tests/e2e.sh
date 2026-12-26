@@ -61,7 +61,7 @@ for v in $versions; do
   export XDG_CACHE_HOME="$work/cache-plugin-$v"
   plugin_hash=$("$nixbin" eval "${common[@]}" --plugin-files "$plugin" --expr "$expr")
 
-  [[ -e "$XDG_CACHE_HOME/nix/tarmac/v3/pack.0" ]] || {
+  [[ -e "$XDG_CACHE_HOME/nix/tarmac-cache/v3/pack.0" ]] || {
     echo "FAIL $v: plugin store not populated" >&2
     exit 1
   }

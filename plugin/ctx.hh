@@ -77,8 +77,9 @@ struct Ctx {
     }
   }
 
+  // not "tarmac": a plugin from before v3 resets that by removing it whole
   static auto defaultDir() -> std::string {
-    return (nix::getCacheDir() / "tarmac").string();
+    return (nix::getCacheDir() / "tarmac-cache").string();
   }
 
   static auto get(const std::string &dir = defaultDir())

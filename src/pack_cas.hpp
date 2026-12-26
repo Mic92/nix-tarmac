@@ -13,8 +13,8 @@
 
 // The directory that a cache lives in, inside the one the user names. Bump it
 // when IndexEntry, the pack encoding, the eval store's records or the locking
-// changes: a plugin that does not know the new rules then keeps to its own
-// files.
+// changes: plugins since this layout keep to their own version's files. An
+// older plugin's reset removes the directory the user names, this one in it.
 constexpr const char *kCacheVersion = "v3";
 
 auto blake3_hash(std::string_view data) -> std::string;

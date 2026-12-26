@@ -34,8 +34,8 @@ builtin_size() { mib "$work/b/nix/tarball-cache-v2/objects"; }
 # allocated blocks instead of its length. The pack file itself is not sparse.
 plugin_size() {
   local pack index
-  pack=$(mib "$work/p/nix/tarmac/v3"/pack.*)
-  index=$(du -sm "$work/p/nix/tarmac/v3/index/data.mdb" | cut -f1)
+  pack=$(mib "$work/p/nix/tarmac-cache/v3"/pack.*)
+  index=$(du -sm "$work/p/nix/tarmac-cache/v3/index/data.mdb" | cut -f1)
   echo $((pack + index))
 }
 
