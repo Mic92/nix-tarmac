@@ -35,9 +35,9 @@ public:
   // waits for a running writer; resets a corrupt cache
   static auto open(const std::string &dir) -> std::unique_ptr<PackCas>;
   ~PackCas();
-  // true only if stat proves dir's index to be the file this handle has
-  // open; a failed stat proves nothing
-  [[nodiscard]] auto at(const std::string &dir) const -> bool;
+  // whether dir names the directory this store holds open; none if stat
+  // cannot say
+  [[nodiscard]] auto at(const std::string &dir) const -> std::optional<bool>;
 
   PackCas(const PackCas &) = delete;
   PackCas(PackCas &&) = delete;

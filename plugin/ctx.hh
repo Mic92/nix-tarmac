@@ -91,15 +91,11 @@ struct Ctx {
     std::filesystem::create_directories(dir);
     const auto real =
         (std::filesystem::canonical(dir) / kCacheVersion).string();
-    for (const auto &ctx : instances) {
-      if (ctx->dir == real) {
-        return ctx;
-      }
-    }
-    // another path only on proof that it names a store's open index
-    for (const auto &ctx : instances) {
-      if (ctx->store.cas().at(real)) {
-        return ctx;
+    // newest first: a store whose path names another directory or none is
+    // skipped; where stat cannot say, a store keeps its own path
+    for (auto it = instances.rbegin(); it != instances.rend(); ++it) {
+      if ((*it)->store.cas().at(real).value_or((*it)->dir == real)) {
+        return *it;
       }
     }
     return instances.emplace_back(std::make_shared<Ctx>(real));
