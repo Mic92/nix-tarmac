@@ -13,12 +13,12 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 struct Ctx {
   std::mutex mutex; // single writer; reads are lock-free
@@ -52,16 +52,23 @@ struct Ctx {
   static auto get(const std::string &dir = defaultDir())
       -> std::shared_ptr<Ctx> {
     static std::mutex mutex;
-    static std::map<std::string, std::shared_ptr<Ctx>> instances;
+    static std::vector<std::shared_ptr<Ctx>> instances;
     const std::scoped_lock lock(mutex);
     // canonical() needs the directory to exist
     std::filesystem::create_directories(dir);
-    const auto key = std::filesystem::canonical(dir).string();
-    auto &ctx = instances[key];
-    if (!ctx) {
-      ctx = std::make_shared<Ctx>(key);
+    const auto real = std::filesystem::canonical(dir).string();
+    for (const auto &ctx : instances) {
+      if (ctx->dir == real) {
+        return ctx;
+      }
     }
-    return ctx;
+    // another path only on proof that it names a store's open index
+    for (const auto &ctx : instances) {
+      if (ctx->store.cas().at(real)) {
+        return ctx;
+      }
+    }
+    return instances.emplace_back(std::make_shared<Ctx>(real));
   }
 };
 

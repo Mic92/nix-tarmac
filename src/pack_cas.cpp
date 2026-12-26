@@ -855,3 +855,13 @@ void PackCas::meta_scan(
     mdb_check(res, "cursor_get");
   }
 }
+
+auto PackCas::at(const std::string &dir) const -> bool {
+  mdb_filehandle_t data_fd = -1;
+  struct stat opened{};
+  struct stat named{};
+  return mdb_env_get_fd(impl_->env, &data_fd) == MDB_SUCCESS &&
+         fstat(data_fd, &opened) == 0 &&
+         stat((dir + "/index/data.mdb").c_str(), &named) == 0 &&
+         opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+}
