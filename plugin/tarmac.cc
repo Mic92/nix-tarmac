@@ -271,7 +271,7 @@ struct FastTarballInputScheme : nix::fetchers::InputScheme {
     if (cached && !cached->expired) {
       info = cached->value;
     } else {
-      info = ctx.healing([&] { return download(settings, url, cached); });
+      info = ctx.healing([&] { return download(ctx, settings, url, cached); });
       settings.getCache()->upsert(key, info);
     }
 
@@ -311,9 +311,9 @@ struct FastTarballInputScheme : nix::fetchers::InputScheme {
 private:
   using CachedResult = std::optional<nix::fetchers::Cache::Result>;
 
-  static auto download(const Settings &settings, const std::string &url,
-                       const CachedResult &cached) -> Attrs {
-    auto &ctx = *Ctx::get();
+  static auto download(Ctx &ctx, const Settings &settings,
+                       const std::string &url, const CachedResult &cached)
+      -> Attrs {
     nix::FileTransferRequest req{nix::VerbatimURL{url}};
     if (cached) {
       req.expectedETag = nix::fetchers::getStrAttr(cached->value, "etag");
