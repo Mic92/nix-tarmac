@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# fetch a tarball flake input with the builtin fetcher and with the plugin;
-# the tree attributes must match and the plugin must actually populate its
-# store
+# run the plugin under each Nix of the flake: tests/fetch_tree.sh, the lock of
+# an immutable tarball, the fallback for an unsupported Nix, the eval store
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,81 +13,14 @@ else
 fi
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
 
-mkdir -p "$work/src/sub"
-echo hello >"$work/src/file.txt"
-echo world >"$work/src/sub/nested.txt"
-ln -s file.txt "$work/src/link"
-ln "$work/src/file.txt" "$work/src/hardlink"
-tar -C "$work" -cf "$work/src.tar" src/file.txt src
-echo replaced >"$work/src/sub/nested.txt"
-tar -C "$work" -rf "$work/src.tar" src/sub/nested.txt
-gzip "$work/src.tar"
-url="file://$work/src.tar.gz"
-# narHash and lastModified
-attrs_of() {
-  echo "builtins.toJSON (removeAttrs (builtins.fetchTree { type = \"tarball\"; url = \"$1\"; }) [ \"outPath\" ])"
-}
-expr=$(attrs_of "$url")
-
-# a zip keeps its executable bit and symlink only when libarchive reads the
-# central directory, which it cannot do on a stream
-python3 - "$work/src.zip" <<'EOF'
-import sys, zipfile
-
-with zipfile.ZipFile(sys.argv[1], "w") as z:
-    for name, mode, data in [
-        ("src/run", 0o100755, "#!/bin/sh\n"),
-        ("src/link", 0o120777, "run"),
-        ("src/sub/plain", 0o100644, "plain\n"),
-    ]:
-        info = zipfile.ZipInfo(name, (2020, 1, 2, 3, 4, 6))
-        info.create_system = 3
-        info.external_attr = mode << 16
-        z.writestr(info, data)
-EOF
-zip_expr=$(attrs_of "file://$work/src.zip")
+source "$repo/tests/fetch_tree.sh"
 
 for v in $versions; do
   nixbin=$(nix build --no-link --print-out-paths "$repo#plugin-$v.nix.out")/bin/nix
   plugin=$(nix build --no-link --print-out-paths "$repo#plugin-$v")/lib/nix/plugins
-  common=(--extra-experimental-features 'nix-command flakes' --impure --raw)
-
-  export XDG_CACHE_HOME="$work/cache-builtin-$v"
-  builtin_hash=$("$nixbin" eval "${common[@]}" --expr "$expr")
-
-  export XDG_CACHE_HOME="$work/cache-plugin-$v"
-  plugin_hash=$("$nixbin" eval "${common[@]}" --plugin-files "$plugin" --expr "$expr")
-
-  [[ -e "$XDG_CACHE_HOME/nix/tarmac/pack.0" ]] || {
-    echo "FAIL $v: plugin store not populated" >&2
-    exit 1
-  }
-  [[ $builtin_hash == "$plugin_hash" ]] || {
-    echo "FAIL $v: tree mismatch: builtin=$builtin_hash plugin=$plugin_hash" >&2
-    exit 1
-  }
-
-  export XDG_CACHE_HOME="$work/cache-builtin-$v"
-  builtin_zip=$("$nixbin" eval "${common[@]}" --expr "$zip_expr")
-  export XDG_CACHE_HOME="$work/cache-plugin-$v"
-  plugin_zip=$("$nixbin" eval "${common[@]}" --plugin-files "$plugin" --expr "$zip_expr")
-  [[ $builtin_zip == "$plugin_zip" ]] || {
-    echo "FAIL $v: zip mismatch: builtin=$builtin_zip plugin=$plugin_zip" >&2
-    exit 1
-  }
-
-  # warm hit: served from the tarmac store without touching the tarball
-  mv "$work/src.tar.gz" "$work/src.tar.gz.hidden"
-  hit_hash=$("$nixbin" eval "${common[@]}" --plugin-files "$plugin" --expr "$expr")
-  mv "$work/src.tar.gz.hidden" "$work/src.tar.gz"
-  [[ $hit_hash == "$builtin_hash" ]] || {
-    echo "FAIL $v: cache hit mismatch" >&2
-    exit 1
-  }
-
-  echo "OK $v: $builtin_hash"
+  compare_trees "$v" "$nixbin" "$plugin"
 done
 
 # lockable tarball protocol (#19): a `Link: <...>; rel="immutable"` header
@@ -123,7 +55,7 @@ srv.serve_forever()
 EOF
 coproc SERVER { cd "$immut_dir" && exec python3 server.py; }
 read -r port <&"${SERVER[0]}"
-trap 'kill $SERVER_PID 2>/dev/null; rm -rf "$work"' EXIT
+trap 'kill $SERVER_PID 2>/dev/null; chmod -R u+w "$work"; rm -rf "$work"' EXIT
 channel_url="http://127.0.0.1:$port/channel/src.tar.gz"
 
 for v in $versions; do
@@ -149,11 +81,8 @@ done
 old_nixpkgs=github:NixOS/nixpkgs/f4b6996c4e8b9ee06ce147ec344c885f51071b14
 nixbin=$(nix build --no-link --print-out-paths "$old_nixpkgs#nixVersions.nix_2_31.out")/bin/nix
 plugin=$(nix build --no-link --print-out-paths "$repo#plugin-dispatcher")/lib/nix/plugins
-export XDG_CACHE_HOME="$work/cache-degrade"
-ref_hash=$("$nixbin" eval --extra-experimental-features 'nix-command flakes' \
-  --impure --raw --expr "$expr")
-out=$("$nixbin" eval --extra-experimental-features 'nix-command flakes' \
-  --impure --raw --plugin-files "$plugin" --expr "$expr" 2>"$work/degrade.log")
+ref_hash=$(fetch_tree "$nixbin" "$work/cache-degrade" "$url")
+out=$(fetch_tree "$nixbin" "$work/cache-degrade" "$url" --plugin-files "$plugin" 2>"$work/degrade.log")
 grep -q 'falling back to the builtin fetcher' "$work/degrade.log" || {
   echo "FAIL degrade: expected fallback warning" >&2
   exit 1

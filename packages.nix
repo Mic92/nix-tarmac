@@ -78,5 +78,7 @@ lib.makeScope newScope (
       };
 
     plugin-dispatcher = self.mkDispatcher [ ];
+
+    fetch-tree = self.callPackage ./fetch-tree.nix { };
   }
 )
